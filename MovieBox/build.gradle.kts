@@ -2,8 +2,8 @@ version = 5
 
 cloudstream {
     language = "id"
-    authors = listOf("ExtremeBoy")
+    authors = listOf("asaputra22")
     status = 1
     tvTypes = listOf("Anime", "Movie", "TvSeries")
-    iconUrl = "https://www.google.com/s2/favicons?domain=https://themoviebox.org&sz=%size%"
+    iconUrl = "https://www.google.com/s2/favicons?domain=https://themoviebox.org"
 }
