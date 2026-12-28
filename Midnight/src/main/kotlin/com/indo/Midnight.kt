@@ -28,6 +28,7 @@ import org.jsoup.Jsoup
 import org.jsoup.parser.Parser
 
 import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.cloudstream3.utils.AppUtils.tryParseJson
 import com.lagradost.cloudstream3.utils.ExtractorLink
@@ -35,12 +36,15 @@ import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import com.lagradost.nicehttp.JsonAsString
 
-class MovieBox : MainAPI() {
+private typealias JsonMap = Map<String, Any?>
+private typealias RawMap = Map<*, *>
+
+class Midnight : MainAPI() {
     override var mainUrl = "https://themoviebox.org"
     private val apiBase = "https://h5-api.aoneroom.com"
     private val playApiBase = "https://h5.aoneroom.com"
 
-    override var name = "MovieBox"
+    override var name = "Midnight"
     override val hasMainPage = true
     override var lang = "id"
     override val hasDownloadSupport = true
@@ -53,29 +57,19 @@ class MovieBox : MainAPI() {
     // (tabId 2 = movies, 5 = series). "Latest" sorts by release date; "Drama"/"Anime" genres keep
     // out the short clips that otherwise flood the newest items. Year "now" = the current year.
     override val mainPage = mainPageOf(
-        "rank:4809349160627587984" to "Drama yang Sedang Trending🔥",
-        "rank:8821254238245470240" to "Film yang Sedang Tren",
-        "rank:6528093688173053896" to "Film Indonesia Lagi Ngetren",
-        "rank:567783349092340776" to "🔥Hot Short TV",
-        //"rank:392777964875924560" to "Gratis Sekarang 🎉",
-        "rank:697898871149713296" to "✨Film & Serial Pilihan untuk Liburan",
-        "rank:5283462032510044280" to "Drama Indonesia Terkini💗",
-        "rank:4380734070238626200" to "K-Drama Terbaru",
-        "rank:8617025562613270856" to "Masuk ke Dunia Anime🌟",
-        "rank:4019055174353407000" to "Baru di Moviebox",
-        "rank:1469286917119311888" to "Tren Barat",
-        "rank:8624142774394406504" to "Hits Drama Tiongkok",
-        "rank:5848753831881965888" to "Cerita Horor Indonesia 💀",
-        "rank:3528002473103362040" to "Horor & Kriminal Kocak 😈",
-        "rank:1164329479448281992" to "Drama Thailand yang Sedang Tren",
-        "rank:3770510954220470720" to "Waktu Bersama Keluarga🏡",
-        "rank:4133256925603588432" to "Drama Jepang Populer",
-        "rank:5549742004948601072" to "Drama Dubbing Indonesia",
-        "rank:7132534597631837112" to "Film Anime Penuh Jiwa Anak",
-        "rank:5863917898430924656" to "Aksi & Kriminal 👊",
-        "rank:7267828779190834440" to "100% CINTA 💗",
-        "rank:3766111568753312664" to "Dunia Cyberpunk 🎮",
-        "rank:1653005382303864120" to "Monster & Titan ⚡",
+        "rank:8170622407217234072" to "Vivamax Movies",
+        "rank:2093605144603544208" to "Tbonx Collection",
+        "rank:1033693527613627536" to "Porn Top Videos",
+        "rank:8805880198798493664" to "Cinepop Collection",
+        "rank:4283712533380449360" to "Late-night Shorts",
+        "rank:1520557276392735600" to "Hentai Anime",
+        "rank:6508117941845124144" to "Indian 18+",
+        "rank:7364316894532720656" to "Japanese 18+",
+        "rank:4105487575106966448" to "Korea 18+",
+        "rank:3628141198977782704" to "Chinese 18+",
+        "rank:575610595202984256" to "UllU Drama List",
+        "rank:5624427252462011248" to "UllU Movie List",
+        "rank:8448366367312612120" to "18+ Dramas",
     )
 
     private val baseHeaders = mapOf(
@@ -115,7 +109,7 @@ class MovieBox : MainAPI() {
         )
         val resp = app.get("$apiBase/wefeed-h5api-bff/home?host=themoviebox.org", headers = headers, referer = "$mainUrl/")
         val xUser = resp.headers["x-user"] ?: ""
-        val token = tryParseJson<Map<String, Any?>>(xUser)?.get("token")?.toString()
+        val token = tryParseJson<JsonMap>(xUser)?.get("token")?.toString()
         if (!token.isNullOrBlank()) {
             bearerToken = token
         }
@@ -139,10 +133,202 @@ class MovieBox : MainAPI() {
         return url.substringBefore("?").substringAfterLast("/")
     }
 
-    private fun toTvType(subjectType: Int?): TvType = when (subjectType) {
-        2 -> TvType.Anime
-        3 -> TvType.TvSeries
-        else -> TvType.Movie
+    private fun toTvType(subjectType: Int?, genre: String? = null): TvType {
+        val isAnimeGenre = genre
+            ?.split(",")
+            ?.any {
+                val g = it.trim().lowercase(Locale.ROOT)
+                g == "anime" || g == "animation"
+            } == true
+        return when (subjectType) {
+            1 -> TvType.Movie
+            2, 3 -> if (isAnimeGenre) TvType.Anime else TvType.TvSeries
+            else -> TvType.Movie
+        }
+    }
+
+    private fun extractYear(raw: Any?): Int? {
+        val text = raw?.toString()?.trim().orEmpty()
+        if (text.isBlank()) return null
+        return Regex("""\b(19|20)\d{2}\b""").find(text)?.value?.toIntOrNull()
+            ?: text.take(4).toIntOrNull()?.takeIf { it in 1900..2100 }
+    }
+
+    private fun formatTitleWithYear(title: String, year: Int?): String {
+        val cleanTitle = title.trim()
+        if (year == null) return cleanTitle
+        val suffix = "($year)"
+        return if (cleanTitle.endsWith(suffix)) cleanTitle else "$cleanTitle $suffix"
+    }
+
+    private fun parseDurationMinutes(raw: Any?): Int? {
+        when (raw) {
+            null -> return null
+            is Number -> {
+                val value = raw.toLong()
+                if (value <= 0L) return null
+                return if (value >= 360L) (value / 60L).toInt().takeIf { it > 0 } else value.toInt()
+            }
+        }
+        val text = raw.toString().trim()
+        if (text.isBlank() || text == "0" || text.equals("null", true)) return null
+
+        text.toDoubleOrNull()?.toLong()?.let { num ->
+            if (num <= 0L) return null
+            return if (num >= 360L) (num / 60L).toInt().takeIf { it > 0 } else num.toInt()
+        }
+
+        Regex("""^(\d{1,2}):(\d{2})(?::(\d{2}))?$""").matchEntire(text)?.let { m ->
+            val p1 = m.groupValues[1].toIntOrNull() ?: 0
+            val p2 = m.groupValues[2].toIntOrNull() ?: 0
+            val p3 = m.groupValues[3].toIntOrNull()
+            val total = if (p3 != null) p1 * 60 + p2 + if (p3 >= 30) 1 else 0 else p1
+            return total.takeIf { it > 0 }
+        }
+
+        val hours = Regex("""(\d+)\s*(?:h|hr|hrs|hour|hours|j|jam)\b""", RegexOption.IGNORE_CASE)
+            .find(text)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+        val minutes = Regex("""(\d+)\s*(?:m|min|mins|minute|minutes|menit)\b""", RegexOption.IGNORE_CASE)
+            .find(text)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+        return (hours * 60 + minutes).takeIf { it > 0 }
+    }
+
+    private fun extractActors(data: RawMap, subject: RawMap): List<ActorData> {
+        val rawList = listOf(
+            data["stars"], subject["stars"],
+            data["cast"], subject["cast"],
+            data["actors"], subject["actors"]
+        ).firstNotNullOfOrNull { candidate ->
+            (candidate as? List<*>)?.takeIf { it.isNotEmpty() }
+        } ?: return emptyList()
+
+        return rawList.mapNotNull { entry ->
+            val m = entry as? RawMap ?: return@mapNotNull null
+            val actorName = listOf("name", "staffName", "fullName")
+                .firstNotNullOfOrNull { key ->
+                    m[key]?.toString()?.trim()?.takeIf { it.isNotBlank() && !it.equals("null", true) }
+                } ?: return@mapNotNull null
+            val role = listOf("character", "role", "roleName", "characterName")
+                .firstNotNullOfOrNull { key ->
+                    m[key]?.toString()?.trim()?.takeIf { it.isNotBlank() && !it.equals("null", true) }
+                }
+            val staffType = toInt(m["staffType"])
+            if (staffType != null && staffType != 1 && role.isNullOrBlank()) return@mapNotNull null
+            val avatar = listOf("avatarUrl", "avatar", "photo", "image", "headImg", "profilePath")
+                .firstNotNullOfOrNull { key ->
+                    val rawAvatar = m[key]
+                    val avatarUrl = when (rawAvatar) {
+                        is RawMap -> rawAvatar["url"]?.toString()
+                        else -> rawAvatar?.toString()
+                    }?.trim()
+                    avatarUrl?.takeIf { MidnightPlayback.http(it) }
+                }
+            ActorData(
+                actor = Actor(actorName, avatar),
+                roleString = role
+            )
+        }.distinctBy { it.actor.name to it.roleString }
+    }
+
+    private fun isSupportedDubEntry(dub: RawMap): Boolean {
+        val langs = listOf("lanName", "lan", "language")
+            .mapNotNull { key ->
+                dub[key]?.toString()?.trim()?.takeIf { it.isNotBlank() && !it.equals("null", true) }
+            }
+        if (langs.isEmpty()) return true
+        return langs.any { MidnightPlayback.audioCategory(it) != MidnightPlayback.AudioCategory.UNSUPPORTED }
+    }
+
+    private fun resolvePrimaryDubSubjectId(dubs: List<RawMap>, fallbackSubjectId: String): String {
+        val validDubs = dubs.mapNotNull { dub ->
+            val sid = dub["subjectId"]?.toString()?.trim()?.takeIf { it.matches(Regex("[0-9]+")) }
+                ?: return@mapNotNull null
+            Triple(sid, toInt(dub["type"]), dub)
+        }
+
+        val selected = validDubs.firstOrNull { (sid, type, _) ->
+            sid == fallbackSubjectId && (type == 0 || type == 5 || type == null)
+        }
+            ?: validDubs.firstOrNull { (_, type, dub) ->
+                type == 0 && isSupportedDubEntry(dub)
+            }
+            ?: validDubs.firstOrNull { (_, type, dub) ->
+                type == 5 && isSupportedDubEntry(dub)
+            }
+
+        return selected?.first ?: fallbackSubjectId
+    }
+
+    private fun extractTrailerFromJson(subject: RawMap, data: RawMap): String? {
+        val trailerCandidates = listOfNotNull(
+            subject["trailer"],
+            data["trailer"],
+            subject["trailerUrl"],
+            data["trailerUrl"],
+        )
+        for (candidate in trailerCandidates) {
+            when (candidate) {
+                is String -> {
+                    val clean = candidate.trim()
+                    if (MidnightPlayback.http(clean) && !MidnightPlayback.notice(clean)) return clean
+                }
+                is RawMap -> {
+                    val directUrl = candidate["url"]?.toString()?.trim()
+                    if (!directUrl.isNullOrBlank() && MidnightPlayback.http(directUrl) && !MidnightPlayback.notice(directUrl)) {
+                        return directUrl
+                    }
+                    for (videoKey in listOf("videoAddress", "VideoAddress")) {
+                        val video = candidate[videoKey] as? RawMap ?: continue
+                        val url = video["url"]?.toString()?.trim()
+                        if (!url.isNullOrBlank() && MidnightPlayback.http(url) && !MidnightPlayback.notice(url)) {
+                            return url
+                        }
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    private suspend fun fetchTrailerUrl(
+        detailPath: String,
+        subjectId: String,
+        subject: RawMap,
+        data: RawMap,
+    ): Pair<String, String>? {
+        extractTrailerFromJson(subject, data)?.let {
+            return it to "${MidnightPlayback.WEB_PAGE_HOST}/"
+        }
+        if (subjectId.isBlank() || detailPath.isBlank()) return null
+
+        val encodedPath = URLEncoder.encode(detailPath, "UTF-8")
+        val candidates = listOf(
+            "${MidnightPlayback.WEB_PAGE_HOST}/movies/$encodedPath?id=$subjectId&type=/movie/detail&lang=en",
+            "$mainUrl/movies/$encodedPath?id=$subjectId&type=/movie/detail&lang=en",
+        ).distinct()
+
+        return withTimeoutOrNull(5000) {
+            for (pageUrl in candidates) {
+                try {
+                    val originReferer = pageUrl.substringBefore("/movies/") + "/"
+                    val html = app.get(
+                        pageUrl,
+                        headers = mapOf(
+                            "User-Agent" to MidnightPlayback.WEB_UA,
+                            "Referer" to originReferer
+                        ),
+                        timeout = 4
+                    ).text
+                    playbackContext.trailerUrl(html, subjectId)?.let {
+                        return@withTimeoutOrNull it to originReferer
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                }
+            }
+            null
+        }
     }
 
     private fun toInt(v: Any?): Int? = when (v) {
@@ -154,32 +340,38 @@ class MovieBox : MainAPI() {
         else -> null
     }
 
-    private fun toSubjectList(raw: String): List<Map<String, Any?>> {
-        val root = tryParseJson<Map<String, Any?>>(raw) ?: return emptyList()
-        val data = root["data"] as? Map<*, *> ?: return emptyList()
+    private fun toSubjectList(raw: String): List<JsonMap> {
+        val root = tryParseJson<JsonMap>(raw) ?: return emptyList()
+        val data = root["data"] as? RawMap ?: return emptyList()
         val list = (data["subjectList"] ?: data["items"]) as? List<*> ?: return emptyList()
-        return list.mapNotNull { it as? Map<String, Any?> }
+        return list.mapNotNull { it as? JsonMap }
     }
 
-    private fun toSearchResponseFromSubject(s: Map<String, Any?>): SearchResponse? {
+    private fun toSearchResponseFromSubject(s: JsonMap): SearchResponse? {
         val path = s["detailPath"]?.toString()?.ifBlank { null } ?: return null
         val title = s["title"]?.toString()?.ifBlank { null } ?: return null
         val subjectType = toInt(s["subjectType"])
-        val tvType = toTvType(subjectType)
-        val cover = (s["cover"] as? Map<*, *>)?.get("url")?.toString()
+        val genre = s["genre"]?.toString()
+        val tvType = toTvType(subjectType, genre)
+        val cover = (s["cover"] as? RawMap)?.get("url")?.toString()
         val imdbRating = s["imdbRatingValue"]?.toString()?.toDoubleOrNull()
+        val year = extractYear(s["releaseDate"] ?: s["year"])
+        val displayTitle = formatTitleWithYear(title, year)
 
         return when (tvType) {
-            TvType.TvSeries -> newTvSeriesSearchResponse(title, "$mainUrl/moviesDetail/$path", TvType.TvSeries) {
+            TvType.TvSeries -> newTvSeriesSearchResponse(displayTitle, "$mainUrl/moviesDetail/$path", TvType.TvSeries) {
                 this.posterUrl = cover
+                this.year = year
                 this.score = Score.from10(imdbRating)
             }
-            TvType.Anime -> newAnimeSearchResponse(title, "$mainUrl/moviesDetail/$path", TvType.Anime) {
+            TvType.Anime -> newAnimeSearchResponse(displayTitle, "$mainUrl/moviesDetail/$path", TvType.Anime) {
                 this.posterUrl = cover
+                this.year = year
                 this.score = Score.from10(imdbRating)
             }
-            else -> newMovieSearchResponse(title, "$mainUrl/moviesDetail/$path", TvType.Movie) {
+            else -> newMovieSearchResponse(displayTitle, "$mainUrl/moviesDetail/$path", TvType.Movie) {
                 this.posterUrl = cover
+                this.year = year
                 this.score = Score.from10(imdbRating)
             }
         }
@@ -214,7 +406,7 @@ class MovieBox : MainAPI() {
                 "Authorization" to "Bearer $token",
                 "X-Request-Lang" to "en"
             )
-            val allItems = mutableListOf<Map<String, Any?>>()
+            val allItems = mutableListOf<JsonMap>()
             var page = 1
             val maxPages = 10
             var hasMore = true
@@ -222,13 +414,13 @@ class MovieBox : MainAPI() {
             while (page <= maxPages && hasMore) {
                 val body = """{"keyword":"$query","page":$page,"perPage":28,"subjectType":0}"""
                 val raw = app.post("$apiBase/wefeed-h5api-bff/subject/search", json = JsonAsString(body), headers = headers, referer = "$mainUrl/").text ?: ""
-                val root = tryParseJson<Map<String, Any?>>(raw)
-                val data = root?.get("data") as? Map<*, *> ?: break
-                val pager = data["pager"] as? Map<*, *>
+                val root = tryParseJson<JsonMap>(raw)
+                val data = root?.get("data") as? RawMap ?: break
+                val pager = data["pager"] as? RawMap
                 hasMore = pager?.get("hasMore") as? Boolean ?: false
                 val items = data["items"] as? List<*> ?: emptyList<Any>()
                 if (items.isEmpty()) break
-                allItems.addAll(items.mapNotNull { it as? Map<String, Any?> })
+                allItems.addAll(items.mapNotNull { it as? JsonMap })
                 page++
             }
 
@@ -251,11 +443,11 @@ class MovieBox : MainAPI() {
             .mapNotNull { toSearchResponseFromSubject(it) }
     }
 
-    private suspend fun fetchDetailData(detailPath: String): Map<*, *>? {
+    private suspend fun fetchDetailData(detailPath: String): RawMap? {
         try {
             val raw = apiGetWithToken("/wefeed-h5api-bff/detail?detailPath=$detailPath")
-            val data = tryParseJson<Map<String, Any?>>(raw)?.get("data") as? Map<*, *>
-            if (data != null && data["subject"] is Map<*, *>) return data
+            val data = tryParseJson<JsonMap>(raw)?.get("data") as? RawMap
+            if (data != null && data["subject"] is RawMap) return data
         } catch (_: Exception) {}
 
         return try {
@@ -263,8 +455,8 @@ class MovieBox : MainAPI() {
                 "$playApiBase/wefeed-h5-bff/web/subject/detail?detailPath=$detailPath",
                 headers = baseHeaders + mapOf("Referer" to "https://123movienow.cc/")
             ).text
-            val fallbackData = tryParseJson<Map<String, Any?>>(fallbackRaw)?.get("data") as? Map<*, *>
-            if (fallbackData != null && fallbackData["subject"] is Map<*, *>) fallbackData else null
+            val fallbackData = tryParseJson<JsonMap>(fallbackRaw)?.get("data") as? RawMap
+            if (fallbackData != null && fallbackData["subject"] is RawMap) fallbackData else null
         } catch (_: Exception) {
             null
         }
@@ -273,40 +465,65 @@ class MovieBox : MainAPI() {
     override suspend fun load(url: String): LoadResponse {
         val detailPath = detailPathFromUrl(url)
         val data = fetchDetailData(detailPath) ?: throw ErrorLoadingException("Missing data")
-        val subject = data["subject"] as? Map<*, *> ?: throw ErrorLoadingException("Missing subject")
-        val resource = data["resource"] as? Map<*, *>
+        val subject = data["subject"] as? RawMap ?: throw ErrorLoadingException("Missing subject")
+        val resource = data["resource"] as? RawMap
 
         val title = subject["title"]?.toString() ?: throw ErrorLoadingException("Title not found")
         val subjectId = subject["subjectId"]?.toString().orEmpty()
-        val tvType = toTvType(toInt(subject["subjectType"]))
+        val subjectType = toInt(subject["subjectType"])
+        val rawGenre = subject["genre"]?.toString()
+        val tvType = toTvType(subjectType, rawGenre)
         val imdbRating = subject["imdbRatingValue"]?.toString()?.toDoubleOrNull()
         val plot = subject["description"]?.toString()
-        val poster = (subject["cover"] as? Map<*, *>)?.get("url")?.toString()
-        val tags = subject["genre"]?.toString()?.split(",")?.map { it.trim() }?.filter { it.isNotBlank() }.orEmpty()
-        val year = subject["releaseDate"]?.toString()?.take(4)?.toIntOrNull()
-        val dubs = (subject["dubs"] as? List<*>)?.mapNotNull { it as? Map<*, *> }.orEmpty()
+        val poster = (subject["cover"] as? RawMap)?.get("url")?.toString()
+        val tags = rawGenre?.split(",")?.map { it.trim() }?.filter { it.isNotBlank() }.orEmpty()
+        val year = extractYear(subject["releaseDate"] ?: subject["year"])
+        val displayTitle = formatTitleWithYear(title, year)
+        val durationMinutes = subject["durationSeconds"]?.toString()?.toDoubleOrNull()?.toLong()
+            ?.takeIf { it > 0L }?.let { (it / 60L).toInt().takeIf { m -> m > 0 } }
+            ?: parseDurationMinutes(subject["duration"])
+            ?: parseDurationMinutes(subject["runtime"])
+            ?: parseDurationMinutes(data["duration"])
+        val actors = extractActors(data, subject)
+        val trailerInfo = fetchTrailerUrl(detailPath, subjectId, subject, data)
+        val trailerUrl = trailerInfo?.first
+        val trailerReferer = trailerInfo?.second ?: "${MidnightPlayback.WEB_PAGE_HOST}/"
+        val isDirectTrailer = trailerUrl?.let {
+            val clean = it.substringBefore("?").lowercase(Locale.ROOT)
+            clean.endsWith(".mp4") || clean.endsWith(".m3u8") || clean.endsWith(".mpd")
+        } ?: false
+        val dubs = (subject["dubs"] as? List<*>)?.mapNotNull { it as? RawMap }.orEmpty()
 
         val seasons = (resource?.get("seasons") as? List<*>)
-            ?.mapNotNull { it as? Map<*, *> }
+            ?.mapNotNull { it as? RawMap }
             .orEmpty()
 
-        val isSeriesLike = seasons.isNotEmpty() && (toInt(seasons.first()["maxEp"]) ?: 0) > 1
+        val hasMultipleEpisodes = seasons.size > 1 || seasons.any { s ->
+            val maxEp = toInt(s["maxEp"]) ?: 0
+            val allEpCount = s["allEp"]?.toString()
+                ?.split(',')
+                ?.mapNotNull { it.trim().toIntOrNull() }
+                ?.size ?: 0
+            maxEp > 1 || allEpCount > 1
+        }
+
+        val isSeriesLike = tvType == TvType.TvSeries ||
+            tvType == TvType.Anime ||
+            subjectType in setOf(2, 3) ||
+            hasMultipleEpisodes
 
         if (isSeriesLike) {
             val episodes = mutableListOf<Episode>()
-
-            val primaryDubs = dubs.filter { it["type"] as? Int == 5 || it["type"] as? Int == 0 }
-            val primaryDub = primaryDubs.firstOrNull()
-            val dubSubjectId = primaryDub?.get("subjectId")?.toString() ?: subjectId
+            val dubSubjectId = resolvePrimaryDubSubjectId(dubs, subjectId)
 
             seasons.forEach { s ->
                 val seasonNo = toInt(s["se"]) ?: return@forEach
                 val allEp = s["allEp"]?.toString()
                 val eps = if (!allEp.isNullOrBlank()) {
-                    allEp.split(',').mapNotNull { it.trim().toIntOrNull() }
+                    allEp.split(',').mapNotNull { it.trim().toIntOrNull() }.distinct().sorted()
                 } else {
                     val max = toInt(s["maxEp"]) ?: 0
-                    (1..max).toList()
+                    if (max > 0) (1..max).toList() else emptyList()
                 }
 
                 eps.forEach { ep ->
@@ -318,12 +535,44 @@ class MovieBox : MainAPI() {
                 }
             }
 
-            return newTvSeriesLoadResponse(title, url, tvType, episodes) {
+            if (episodes.isEmpty()) {
+                val firstSe = toInt(seasons.firstOrNull()?.get("se"))?.takeIf { it > 0 } ?: 1
+                episodes.add(newEpisode("$mainUrl/moviesDetail/$detailPath?sid=$dubSubjectId&se=$firstSe&ep=1") {
+                    this.season = firstSe
+                    this.episode = 1
+                    this.name = "Episode 1"
+                })
+            }
+
+            val resolvedSeriesType = if (tvType == TvType.Anime) TvType.Anime else TvType.TvSeries
+
+            if (resolvedSeriesType == TvType.Anime) {
+                return newAnimeLoadResponse(displayTitle, url, TvType.Anime) {
+                    this.posterUrl = poster
+                    this.plot = plot
+                    this.tags = tags
+                    this.year = year
+                    this.duration = durationMinutes
+                    this.score = Score.from10(imdbRating)
+                    this.actors = actors.ifEmpty { null }
+                    addEpisodes(DubStatus.Subbed, episodes)
+                    if (!trailerUrl.isNullOrBlank()) {
+                        addTrailer(trailerUrl, trailerReferer, isDirectTrailer)
+                    }
+                }
+            }
+
+            return newTvSeriesLoadResponse(displayTitle, url, TvType.TvSeries, episodes) {
                 this.posterUrl = poster
                 this.plot = plot
                 this.tags = tags
                 this.year = year
+                this.duration = durationMinutes
                 this.score = Score.from10(imdbRating)
+                this.actors = actors.ifEmpty { null }
+                if (!trailerUrl.isNullOrBlank()) {
+                    addTrailer(trailerUrl, trailerReferer, isDirectTrailer)
+                }
             }
         }
 
@@ -331,17 +580,27 @@ class MovieBox : MainAPI() {
         val defaultSe = toInt(firstSeason?.get("se")) ?: 0
         val defaultEp = if ((toInt(firstSeason?.get("maxEp")) ?: 0) >= 1) 1 else 0
 
-        return newMovieLoadResponse(title, url, tvType, "$mainUrl/movies/$detailPath?id=$subjectId&type=/movie/detail&detailSe=$defaultSe&detailEp=$defaultEp&lang=en") {
+        return newMovieLoadResponse(
+            displayTitle,
+            url,
+            TvType.Movie,
+            "$mainUrl/movies/$detailPath?id=$subjectId&type=/movie/detail&detailSe=$defaultSe&detailEp=$defaultEp&lang=en"
+        ) {
             this.posterUrl = poster
             this.plot = plot
             this.tags = tags
             this.year = year
+            this.duration = durationMinutes
             this.score = Score.from10(imdbRating)
+            this.actors = actors.ifEmpty { null }
+            if (!trailerUrl.isNullOrBlank()) {
+                addTrailer(trailerUrl, trailerReferer, isDirectTrailer)
+            }
         }
     }
 
     private companion object PlaybackAuth {
-        const val TAG = "MovieBox"
+        const val TAG = "Midnight"
         private const val PLAYBACK_TOKEN_URL =
             "https://apig.inmoviebox.com/wefeed-mobile-bff/tab/ranking-list?tabId=0&categoryType=4516404531735022304&page=1&perPage=1"
         private const val PLAYBACK_USER_AGENT =
@@ -384,7 +643,7 @@ class MovieBox : MainAPI() {
 
 
     private val playbackApiBase = "https://api3.aoneroom.com"
-    private val playbackContext = MovieboxPlaybackContext()
+    private val playbackContext = MidnightPlaybackContext()
     private val modernPlaybackDeviceId: String by lazy {
         ByteArray(16).also { java.security.SecureRandom().nextBytes(it) }
             .joinToString("") { "%02x".format(it) }
@@ -521,7 +780,7 @@ class MovieBox : MainAPI() {
             .joinToString("") { "%02x".format(it) }
 
     private suspend fun catalogRequest(url: String): String? {
-        val hosts = (MovieboxPlayback.webDomains + "https://moviebox.ph").mapNotNull { URI(it).host }.toSet()
+        val hosts = (MidnightPlayback.webDomains + "https://moviebox.ph").mapNotNull { URI(it).host }.toSet()
         var current = url
         return try {
             repeat(4) {
@@ -531,7 +790,7 @@ class MovieBox : MainAPI() {
                 ) return null
                 val response = app.get(
                     current,
-                    headers = mapOf("User-Agent" to MovieboxPlayback.WEB_UA, "Referer" to "https://${uri.host}/"),
+                    headers = mapOf("User-Agent" to MidnightPlayback.WEB_UA, "Referer" to "https://${uri.host}/"),
                     timeout = 4,
                     allowRedirects = false
                 )
@@ -545,18 +804,18 @@ class MovieBox : MainAPI() {
 
     private fun buildVideoInterceptor(extractorLink: ExtractorLink): Interceptor {
         val scope = extractorLink.url
-        val mediaClient = MovieboxPlayback.client.newBuilder()
+        val mediaClient = MidnightPlayback.client.newBuilder()
             .followRedirects(true)
             .followSslRedirects(false)
             .callTimeout(0, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .addNetworkInterceptor { chain ->
                 val request = chain.request()
-                val permitted = MovieboxPlayback.scopeHeaders(extractorLink.headers, scope, request.url.toString())
+                val permitted = MidnightPlayback.scopeHeaders(extractorLink.headers, scope, request.url.toString())
                 val builder = request.newBuilder()
                 extractorLink.headers.keys.filter { it !in permitted }.forEach { builder.removeHeader(it) }
                 builder.removeHeader("Authorization")
-                if (MovieboxPlayback.scopeHeaders(mapOf("Cookie" to "scope-check"), scope, request.url.toString())["Cookie"] == null) {
+                if (MidnightPlayback.scopeHeaders(mapOf("Cookie" to "scope-check"), scope, request.url.toString())["Cookie"] == null) {
                     builder.removeHeader("Cookie").removeHeader("X-MB-Token")
                 }
                 chain.proceed(builder.build())
@@ -590,10 +849,10 @@ class MovieBox : MainAPI() {
         }
 
     private data class PlaybackChoice(
-        val stream: MovieboxPlayback.Stream,
+        val stream: MidnightPlayback.Stream,
         val headers: Map<String, String>,
         val referer: String,
-        val format: MovieboxPlayback.Format,
+        val format: MidnightPlayback.Format,
     )
 
     override suspend fun loadLinks(
@@ -608,7 +867,7 @@ class MovieBox : MainAPI() {
         val seValue = Regex("[?&](?:se|detailSe)=(\\d+)").find(data)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
         val epValue = Regex("[?&](?:ep|detailEp)=(\\d+)").find(data)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
         val detailData = fetchDetailData(detailPath)
-        val detailSubject = detailData?.get("subject") as? Map<*, *>
+        val detailSubject = detailData?.get("subject") as? RawMap
         val rawType = toInt(detailSubject?.get("subjectType")) ?: 1
         val selected = EpData(
             subjectId = subjectId,
@@ -632,7 +891,7 @@ class MovieBox : MainAPI() {
         val captionFormats = mutableMapOf<Pair<String, String>, String>()
         val detailPaths = mutableMapOf<String, String>()
         val subtitleUrls = linkedSetOf<String>()
-        val validatedUrls = mutableMapOf<String, MovieboxPlayback.Format>()
+        val validatedUrls = mutableMapOf<String, MidnightPlayback.Format>()
         val failedUrls = mutableSetOf<String>()
 
         suspend fun legacyBearer(): String? {
@@ -650,10 +909,10 @@ class MovieBox : MainAPI() {
             return normalBearer
         }
         fun h5SessionHeaders(host: String, referer: String): Headers =
-            MovieboxPlayback.h5Headers(
+            MidnightPlayback.h5Headers(
                 referer,
                 // API bearer is never forwarded to third-party web aliases or media.
-                if (host == MovieboxPlayback.webDomains.first() && modernBearer != null)
+                if (host == MidnightPlayback.webDomains.first() && modernBearer != null)
                     "Bearer $modernBearer"
                 else null,
             )
@@ -664,7 +923,7 @@ class MovieBox : MainAPI() {
                 modernBearer = fetchModernPlaybackBearer()
                 response = playbackRequest(url, modernPlaybackHeaders(url, modernBearer))
             }
-            MovieboxPlayback.metadata(response?.takeIf { it.first == 200 }?.second, subject)?.let {
+            MidnightPlayback.metadata(response?.takeIf { it.first == 200 }?.second, subject)?.let {
                 return it
             }
             // Preserve the established catalog session as a metadata fallback. Do not request
@@ -675,22 +934,22 @@ class MovieBox : MainAPI() {
                 val path = URI(url).let { it.rawPath + "?" + it.rawQuery }
                 response =
                     playbackRequest(url, headersFor(ts, generateSignature("GET", path, ts), bearer))
-                MovieboxPlayback.metadata(response?.takeIf { it.first == 200 }?.second, subject)
+                MidnightPlayback.metadata(response?.takeIf { it.first == 200 }?.second, subject)
                     ?.let {
                         return it
                     }
             }
             // Public H5 detail uses the same exact subject identity; never search/fuzzy-match
             // another title. The H5 endpoint requires the browser fetch-patch headers.
-            val host = MovieboxPlayback.webDomains.first()
+            val host = MidnightPlayback.webDomains.first()
             val webUrl = "$host/wefeed-h5api-bff/detail?subjectId=$subject"
             val web =
-                MovieboxPlayback.h5Get(
+                MidnightPlayback.h5Get(
                     webUrl,
-                    h5SessionHeaders(host, "${MovieboxPlayback.WEB_PAGE_HOST}/"),
+                    h5SessionHeaders(host, "${MidnightPlayback.WEB_PAGE_HOST}/"),
                 )
             Log.d(TAG, "[PLAYBACK-H5] detail subject=$subject HTTP=${web?.first}")
-            return MovieboxPlayback.metadata(web?.takeIf { it.first == 200 }?.second, subject)
+            return MidnightPlayback.metadata(web?.takeIf { it.first == 200 }?.second, subject)
         }
 
         suspend fun collectStreams(
@@ -703,7 +962,7 @@ class MovieBox : MainAPI() {
         ): Int {
             val parsed =
                 try {
-                    MovieboxPlayback.parse(raw, "H5", subject, se, ep, audio, originalLanguage)
+                    MidnightPlayback.parse(raw, "H5", subject, se, ep, audio, originalLanguage)
                 } catch (_: Exception) {
                     emptyList()
                 }
@@ -711,18 +970,18 @@ class MovieBox : MainAPI() {
             // parameters.
             val candidates =
                 parsed
-                    .filter { it.category != MovieboxPlayback.AudioCategory.UNSUPPORTED }
+                    .filter { it.category != MidnightPlayback.AudioCategory.UNSUPPORTED }
                     .flatMap { stream ->
                         val policy = extractPlaybackPolicyResource(stream.cookie)
                         if (
-                            policy != null && MovieboxPlayback.http(policy) && policy != stream.url
+                            policy != null && MidnightPlayback.http(policy) && policy != stream.url
                         ) {
                             listOf(
                                 stream.copy(url = policy, format = "DASH"),
                                 stream.copy(
                                     cookie =
                                         if (
-                                            MovieboxPlayback.scopeHeaders(
+                                            MidnightPlayback.scopeHeaders(
                                                     mapOf("Cookie" to "scope-check"),
                                                     policy,
                                                     stream.url,
@@ -734,10 +993,10 @@ class MovieBox : MainAPI() {
                             )
                         } else listOf(stream)
                     }
-                    .filterNot { MovieboxPlayback.notice(it.url) }
-                    .distinctBy { MovieboxPlayback.requestKey(it) }
+                    .filterNot { MidnightPlayback.notice(it.url) }
+                    .distinctBy { MidnightPlayback.requestKey(it) }
                     .sortedWith(
-                        compareBy<MovieboxPlayback.Stream> { it.codec.contains("hevc", true) }
+                        compareBy<MidnightPlayback.Stream> { it.codec.contains("hevc", true) }
                             .thenBy { it.format.equals("DASH", true) }
                             .thenByDescending { it.quality ?: 0 }
                     )
@@ -748,19 +1007,19 @@ class MovieBox : MainAPI() {
                         async {
                             semaphore.withPermit {
                                 val headers =
-                                    MovieboxPlayback.mediaHeaders(
+                                    MidnightPlayback.mediaHeaders(
                                         stream,
                                         origin,
                                         referer,
-                                        MovieboxPlayback.WEB_UA,
+                                        MidnightPlayback.WEB_UA,
                                     )
                                 val cacheKey = stream.url + "|" + headers.toSortedMap().toString()
                                 val valid =
-                                    validatedUrls[cacheKey]?.let { MovieboxPlayback.Validated(it) }
+                                    validatedUrls[cacheKey]?.let { MidnightPlayback.Validated(it) }
                                         ?: if (cacheKey in failedUrls) null
                                         else
                                             try {
-                                                MovieboxPlayback.validate(stream, headers)
+                                                MidnightPlayback.validate(stream, headers)
                                             } catch (e: CancellationException) {
                                                 throw e
                                             } catch (_: Exception) {
@@ -785,21 +1044,21 @@ class MovieBox : MainAPI() {
                     captionIds[captionKey] = stream.audio
                     captionFormats[captionKey] =
                         when {
-                            valid.format == MovieboxPlayback.Format.DASH ||
+                            valid.format == MidnightPlayback.Format.DASH ||
                                 stream.format.equals("DASH", true) -> "DASH"
-                            valid.format == MovieboxPlayback.Format.HLS ||
+                            valid.format == MidnightPlayback.Format.HLS ||
                                 stream.format.equals("HLS", true) -> "HLS"
                             else -> "MP4"
                         }
                 }
-                val key = MovieboxPlayback.key(stream)
+                val key = MidnightPlayback.key(stream)
                 if (key in choices) continue
                 choices[key] = PlaybackChoice(stream, headers, referer, valid.format)
                 count++
             }
             Log.d(
                 TAG,
-                "[PLAYBACK-H5] subject=$subject parsed=${parsed.size} audioFiltered=${parsed.count { it.category == MovieboxPlayback.AudioCategory.UNSUPPORTED }} candidates=${candidates.size} validated=$count se=$se ep=$ep",
+                "[PLAYBACK-H5] subject=$subject parsed=${parsed.size} audioFiltered=${parsed.count { it.category == MidnightPlayback.AudioCategory.UNSUPPORTED }} candidates=${candidates.size} validated=$count se=$se ep=$ep",
             )
             return count
         }
@@ -809,28 +1068,28 @@ class MovieBox : MainAPI() {
         val subjects = mutableListOf(Triple(selected.subjectId, "", detail))
         // Same-ID server metadata can identify the selected subject's original language.
         val originalLanguage =
-            MovieboxPlayback.audioLanguages(detail ?: JSONObject()).firstOrNull()
-                ?: MovieboxPlayback.objects(detail?.optJSONArray("dubs"))
-                    .firstOrNull { MovieboxPlayback.text(it, "subjectId") == selected.subjectId }
-                    ?.let { MovieboxPlayback.audioLanguages(it).firstOrNull() }
+            MidnightPlayback.audioLanguages(detail ?: JSONObject()).firstOrNull()
+                ?: MidnightPlayback.objects(detail?.optJSONArray("dubs"))
+                    .firstOrNull { MidnightPlayback.text(it, "subjectId") == selected.subjectId }
+                    ?.let { MidnightPlayback.audioLanguages(it).firstOrNull() }
                     .orEmpty()
-        MovieboxPlayback.objects(detail?.optJSONArray("dubs")).forEach { dub ->
-            val sid = MovieboxPlayback.text(dub, "subjectId")
-            val category = MovieboxPlayback.dubCategory(dub)
+        MidnightPlayback.objects(detail?.optJSONArray("dubs")).forEach { dub ->
+            val sid = MidnightPlayback.text(dub, "subjectId")
+            val category = MidnightPlayback.dubCategory(dub)
             if (
-                category != MovieboxPlayback.AudioCategory.UNSUPPORTED &&
+                category != MidnightPlayback.AudioCategory.UNSUPPORTED &&
                     sid.matches(Regex("[0-9]+")) &&
                     subjects.none { it.first == sid }
             )
-                subjects += Triple(sid, MovieboxPlayback.audioLanguages(dub).first(), dub)
+                subjects += Triple(sid, MidnightPlayback.audioLanguages(dub).first(), dub)
         }
         val orderedSubjects =
             subjects.sortedWith(
                 compareBy<Triple<String, String, JSONObject?>> {
                         if (it.first == selected.subjectId) -1
-                        else MovieboxPlayback.audioOrder(it.second)
+                        else MidnightPlayback.audioOrder(it.second)
                     }
-                    .thenBy { MovieboxPlayback.audioName(it.second) }
+                    .thenBy { MidnightPlayback.audioName(it.second) }
             )
         var preferredHost: String? = null
         for ((subject, audio, initialDetail) in orderedSubjects) {
@@ -854,16 +1113,16 @@ class MovieBox : MainAPI() {
             )
             if (path.isNotBlank()) detailPaths[subject] = path
             val encodedPath = URLEncoder.encode(path, "UTF-8")
-            val webDetail = MovieboxPlayback.text(detail, "detailUrl")
+            val webDetail = MidnightPlayback.text(detail, "detailUrl")
             val fromDetail =
-                if (MovieboxPlayback.http(webDetail))
+                if (MidnightPlayback.http(webDetail))
                     URI(webDetail).let { "${it.scheme}://${it.host}" }
                 else null
             val hosts =
                 (listOfNotNull(
                         preferredHost,
-                        fromDetail?.takeIf { it in MovieboxPlayback.webDomains },
-                    ) + MovieboxPlayback.webDomains)
+                        fromDetail?.takeIf { it in MidnightPlayback.webDomains },
+                    ) + MidnightPlayback.webDomains)
                     .distinct()
             // A failed/empty alias must not hide H5 sources on later aliases, including dubbed
             // subjects.
@@ -874,17 +1133,17 @@ class MovieBox : MainAPI() {
                 // The play endpoint ignores/rejects play-host referers; browser pages live on
                 // movieboxhd.net and media CDNs accept that same page origin.
                 val referer =
-                    "${MovieboxPlayback.WEB_PAGE_HOST}/movies/$encodedPath?id=$subject" +
+                    "${MidnightPlayback.WEB_PAGE_HOST}/movies/$encodedPath?id=$subject" +
                         "&type=/movie/detail&detailSe=&detailEp=&lang=en"
                 val response =
-                    MovieboxPlayback.h5Get(url, h5SessionHeaders(host, referer)) ?: continue
+                    MidnightPlayback.h5Get(url, h5SessionHeaders(host, referer)) ?: continue
                 Log.d(TAG, "[PLAYBACK-H5] play host=${URI(host).host} subject=$subject HTTP=${response.first}")
                 if (
                     response.first == 200 &&
                         collectStreams(
                             response.second,
                             subject,
-                            MovieboxPlayback.WEB_PAGE_HOST,
+                            MidnightPlayback.WEB_PAGE_HOST,
                             referer,
                             audio,
                             if (subject == selected.subjectId) originalLanguage else "",
@@ -899,26 +1158,26 @@ class MovieBox : MainAPI() {
         // CloudStream adds the quality itself; do not repeat "1080p" in the source name.
         val orderedChoices =
             choices.values
-                .filter { it.stream.category != MovieboxPlayback.AudioCategory.UNSUPPORTED }
+                .filter { it.stream.category != MidnightPlayback.AudioCategory.UNSUPPORTED }
                 .sortedWith(
                     compareBy<PlaybackChoice> { it.stream.category.ordinal }
                         .thenByDescending { it.stream.quality ?: 0 }
-                        .thenBy { MovieboxPlayback.codecOrder(it.stream.codec) }
+                        .thenBy { MidnightPlayback.codecOrder(it.stream.codec) }
                         .thenBy { it.format.ordinal }
                 )
         val labelCounts = mutableMapOf<String, Int>()
         for (choice in orderedChoices) {
             val stream = choice.stream
-            val label = MovieboxPlayback.label(stream, choice.format)
+            val label = MidnightPlayback.label(stream, choice.format)
             val group = "$label|${stream.quality}"
             val number = (labelCounts[group] ?: 0) + 1
             labelCounts[group] = number
             val finalLabel = label + if (number > 1) " • Server $number" else ""
             val type =
                 when (choice.format) {
-                    MovieboxPlayback.Format.DASH -> ExtractorLinkType.DASH
-                    MovieboxPlayback.Format.HLS -> ExtractorLinkType.M3U8
-                    MovieboxPlayback.Format.VIDEO -> ExtractorLinkType.VIDEO
+                    MidnightPlayback.Format.DASH -> ExtractorLinkType.DASH
+                    MidnightPlayback.Format.HLS -> ExtractorLinkType.M3U8
+                    MidnightPlayback.Format.VIDEO -> ExtractorLinkType.VIDEO
                 }
             callback(
                 newExtractorLink(name, finalLabel, stream.url, type) {
@@ -934,11 +1193,11 @@ class MovieBox : MainAPI() {
             val (subject, stream) = identity
             val suffix =
                 audio.takeIf { it.isNotBlank() }
-                    ?.let { " (${MovieboxPlayback.audioName(it)})" }
+                    ?.let { " (${MidnightPlayback.audioName(it)})" }
                     .orEmpty()
             var hasCaptions = false
             suspend fun emit(raw: String) {
-                val entries = MovieboxPlayback.captionEntries(raw)
+                val entries = MidnightPlayback.captionEntries(raw)
                 if (entries.isEmpty()) return
                 hasCaptions = true
                 entries.forEach { (language, url) ->
@@ -982,16 +1241,16 @@ class MovieBox : MainAPI() {
                 if (detailPath.isNotBlank() && !captionFormat.isNullOrBlank()) {
                     val encodedPath = URLEncoder.encode(detailPath, "UTF-8")
                     val captionReferer =
-                        "${MovieboxPlayback.WEB_PAGE_HOST}/movies/$encodedPath?id=$subject" +
+                        "${MidnightPlayback.WEB_PAGE_HOST}/movies/$encodedPath?id=$subject" +
                             "&type=/movie/detail&detailSe=&detailEp=&lang=en"
                     val captionUrl =
-                        "${MovieboxPlayback.WEB_PAGE_HOST}/wefeed-h5api-bff/subject/caption" +
+                        "${MidnightPlayback.WEB_PAGE_HOST}/wefeed-h5api-bff/subject/caption" +
                             "?format=$captionFormat&id=${URLEncoder.encode(stream,"UTF-8")}" +
                             "&subjectId=$subject&detailPath=$encodedPath"
                     val response =
-                        MovieboxPlayback.h5Get(
+                        MidnightPlayback.h5Get(
                             captionUrl,
-                            h5SessionHeaders(MovieboxPlayback.WEB_PAGE_HOST, captionReferer),
+                            h5SessionHeaders(MidnightPlayback.WEB_PAGE_HOST, captionReferer),
                         )
                     if (response?.first == 200) {
                         try {
@@ -1017,7 +1276,7 @@ class MovieBox : MainAPI() {
 
 }
 
-internal object MovieboxPlayback {
+internal object MidnightPlayback {
     const val WEB_UA =
         "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Mobile Safari/537.36"
     const val WEB_PAGE_HOST = "https://movieboxhd.net"
@@ -1077,7 +1336,7 @@ internal object MovieboxPlayback {
                 Headers::class.java.getDeclaredConstructor(Array<String>::class.java)
             constructor.newInstance(values.toTypedArray()) as Headers
         } catch (e: Exception) {
-            Log.e("MovieBox", "[PLAYBACK-H5] gagal menyusun header: ${e.javaClass.simpleName}")
+            Log.e("Midnight", "[PLAYBACK-H5] gagal menyusun header: ${e.javaClass.simpleName}")
             try {
                 Headers.Builder()
                     .apply {
@@ -1449,7 +1708,7 @@ internal object MovieboxPlayback {
 
     fun label(s: Stream, format: Format): String =
         listOf(
-                "MovieBox",
+                "Midnight",
                 s.category.display.ifBlank { audioName(s.audio) },
                 if (format == Format.VIDEO) "Video" else format.name,
                 codecName(s.codec),
@@ -1860,13 +2119,13 @@ internal object MovieboxPlayback {
 }
 
 /** H5 navigation context only. Never resolves media or substitutes another subject. */
-internal class MovieboxPlaybackContext(
+internal class MidnightPlaybackContext(
     private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
     private val budgetMs: Long = 6000,
 ) {
     private val paths = linkedMapOf<String, Pair<Long, String>>()
     private val allowedHosts =
-        MovieboxPlayback.webDomains.mapNotNull { URI(it).host }.toSet() + "moviebox.ph"
+        MidnightPlayback.webDomains.mapNotNull { URI(it).host }.toSet() + "moviebox.ph"
 
     /** Read only the selected subject's trailer from the website's inert Nuxt JSON table. */
     fun trailerUrl(html: String, subject: String): String? =
@@ -1894,7 +2153,7 @@ internal class MovieboxPlaybackContext(
                                 val video = trailer?.let { field(it, key) } as? JSONObject
                                 val url = video?.let { field(it, "url") } as? String
                                 url?.trim()?.takeIf {
-                                    MovieboxPlayback.http(it) && !MovieboxPlayback.notice(it)
+                                    MidnightPlayback.http(it) && !MidnightPlayback.notice(it)
                                 }
                             }
                         }
@@ -1942,16 +2201,16 @@ internal class MovieboxPlaybackContext(
     }
 
     fun knownPath(metadata: JSONObject, subject: String): String? {
-        val declared = MovieboxPlayback.text(metadata, "subjectId")
+        val declared = MidnightPlayback.text(metadata, "subjectId")
         if (declared.isNotBlank() && declared != subject) return null
         val explicit =
-            MovieboxPlayback.text(metadata, "detailPath").ifBlank {
-                MovieboxPlayback.text(metadata, "detailUrl")
+            MidnightPlayback.text(metadata, "detailPath").ifBlank {
+                MidnightPlayback.text(metadata, "detailUrl")
             }
         // A native /detail?id=... route is not an H5 content slug. Validate the
         // unmodified URL before extracting its path or dropping its ID query.
         return if (explicit.isNotBlank()) path(explicit, subject)
-        else path(MovieboxPlayback.detailPath(metadata, subject), subject)
+        else path(MidnightPlayback.detailPath(metadata, subject), subject)
     }
 
     /** Only direct fields from the same Nuxt subject object are read; JS is never run. */
@@ -2019,7 +2278,7 @@ internal class MovieboxPlaybackContext(
                         val poster =
                             cover
                                 ?.let { value(it, "url") as? String }
-                                ?.takeIf { MovieboxPlayback.http(it) }
+                                ?.takeIf { MidnightPlayback.http(it) }
                         JSONObject()
                             .put("subjectId", id)
                             .put("title", title)
@@ -2042,7 +2301,7 @@ internal class MovieboxPlaybackContext(
         read: suspend (String) -> String?,
     ): String {
         if (!subject.matches(Regex("[0-9]{1,24}"))) return ""
-        val declared = MovieboxPlayback.text(metadata, "subjectId")
+        val declared = MidnightPlayback.text(metadata, "subjectId")
         if (declared.isNotBlank() && declared != subject) return ""
         if (subject == selectedSubject)
             path(selectedPath, subject)?.let {
@@ -2059,7 +2318,7 @@ internal class MovieboxPlaybackContext(
         // Native and saved display titles can differ by language. Search both, but
         // only the exact selected subject may supply a navigation path.
         val titles =
-            (listOf("title", "originalTitle").map { MovieboxPlayback.text(metadata, it) } +
+            (listOf("title", "originalTitle").map { MidnightPlayback.text(metadata, it) } +
                     listOfNotNull(selectedTitle.takeIf { subject == selectedSubject }))
                 .map { it.trim().take(200) }
                 .filter { it.isNotBlank() }
