@@ -56,7 +56,7 @@ class MovieBox : MainAPI() {
         "rank:4809349160627587984" to "Drama yang Sedang Trending🔥",
         "rank:8821254238245470240" to "Film yang Sedang Tren",
         "rank:6528093688173053896" to "Film Indonesia Lagi Ngetren",
-        "rank:567783349092340776" to "🔥Hot Short TV",
+        //"rank:567783349092340776" to "🔥Hot Short TV",
         //"rank:392777964875924560" to "Gratis Sekarang 🎉",
         "rank:697898871149713296" to "✨Film & Serial Pilihan untuk Liburan",
         "rank:5283462032510044280" to "Drama Indonesia Terkini💗",
