@@ -7,7 +7,9 @@ import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.security.MessageDigest
+import java.text.SimpleDateFormat
 import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
@@ -28,6 +30,7 @@ import org.jsoup.Jsoup
 import org.jsoup.parser.Parser
 
 import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.cloudstream3.utils.AppUtils.tryParseJson
 import com.lagradost.cloudstream3.utils.ExtractorLink
@@ -115,7 +118,7 @@ class MovieBox : MainAPI() {
         )
         val resp = app.get("$apiBase/wefeed-h5api-bff/home?host=themoviebox.org", headers = headers, referer = "$mainUrl/")
         val xUser = resp.headers["x-user"] ?: ""
-        val token = tryParseJson<Map<String, Any?>>(xUser)?.get("token")?.toString()
+        val token = tryParseJson>(xUser)?.get("token")?.toString()
         if (!token.isNullOrBlank()) {
             bearerToken = token
         }
@@ -139,23 +142,556 @@ class MovieBox : MainAPI() {
         return url.substringBefore("?").substringAfterLast("/")
     }
 
-    private fun toTvType(subjectType: Int?): TvType = when (subjectType) {
-        2 -> TvType.Anime
-        3 -> TvType.TvSeries
-        else -> TvType.Movie
-    }
-
     private fun toInt(v: Any?): Int? = when (v) {
         is Int -> v
         is Long -> v.toInt()
         is Double -> v.toInt()
         is Float -> v.toInt()
-        is String -> v.toIntOrNull()
+        is String -> v.trim().toIntOrNull() ?: v.trim().toDoubleOrNull()?.toInt()
         else -> null
     }
 
-    private fun toSubjectList(raw: String): List<Map<String, Any?>> {
-        val root = tryParseJson<Map<String, Any?>>(raw) ?: return emptyList()
+    private fun toLong(v: Any?): Long? = when (v) {
+        is Long -> v
+        is Int -> v.toLong()
+        is Double -> v.toLong()
+        is Float -> v.toLong()
+        is String -> v.trim().toLongOrNull() ?: v.trim().toDoubleOrNull()?.toLong()
+        else -> null
+    }
+
+    private fun toDouble(v: Any?): Double? = when (v) {
+        is Double -> v
+        is Float -> v.toDouble()
+        is Int -> v.toDouble()
+        is Long -> v.toDouble()
+        is String -> v.trim().toDoubleOrNull()
+        else -> null
+    }
+
+    private fun toTvType(subjectType: Int?, genre: String? = null): TvType {
+        val isAnimeGenre = genre
+            ?.split(",")
+            ?.any { it.trim().equals("anime", ignoreCase = true) } == true ||
+            genre?.contains("anime", ignoreCase = true) == true
+        return when (subjectType) {
+            1 -> TvType.Movie
+            2 -> if (isAnimeGenre) TvType.Anime else TvType.TvSeries
+            3, 6 -> TvType.TvSeries
+            else -> if (isAnimeGenre) TvType.Anime else TvType.Movie
+        }
+    }
+
+    private fun formatTitleWithYear(title: String, year: Int?): String {
+        val cleanTitle = title.trim()
+        if (year == null || year <= 0) return cleanTitle
+        val suffix = "($year)"
+        return if (cleanTitle.endsWith(suffix)) cleanTitle else "$cleanTitle $suffix"
+    }
+
+    private fun extractImageUrl(raw: Any?): String? {
+        val url = when (raw) {
+            is String -> raw.trim()
+            is Map<*, *> -> listOf("url", "src", "avatarUrl", "path")
+                .firstNotNullOfOrNull { raw[it]?.toString()?.trim()?.takeIf { s -> s.isNotBlank() } }
+            else -> null
+        }
+        return url?.takeIf { MovieboxPlayback.http(it) }
+    }
+
+    private fun parseDurationStringMinutes(raw: String): Int? {
+        val clean = raw.trim().lowercase(Locale.ROOT)
+        if (clean.isBlank()) return null
+
+        Regex("""(\d{1,2}):(\d{2}):(\d{2})""").find(clean)?.let { m ->
+            val h = m.groupValues[1].toIntOrNull() ?: 0
+            val min = m.groupValues[2].toIntOrNull() ?: 0
+            val total = h * 60 + min
+            if (total > 0) return total
+        }
+
+        Regex("""(\d{1,3}):(\d{2})""").find(clean)?.let { m ->
+            val first = m.groupValues[1].toIntOrNull() ?: 0
+            if (first > 0) return first
+        }
+
+        val hours = Regex("""(\d{1,3})\s*(?:j|jam|h|hr|hrs|hour|hours)""")
+            .find(clean)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+        val mins = Regex("""(\d{1,3})\s*(?:m|mnt|min|mins|minute|minutes)""")
+            .find(clean)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+        val combined = hours * 60 + mins
+        return combined.takeIf { it > 0 }
+    }
+
+    private fun extractDurationMinutes(map: Map<*, *>?, isEpisode: Boolean = false): Int? {
+        if (map == null) return null
+        val secondThreshold = if (isEpisode) 300L else 600L
+
+        listOf("durationSeconds", "durationSec", "seconds", "sec").forEach { key ->
+            val num = toLong(map[key])
+            if (num != null && num > 0) {
+                return (num / 60L).toInt().takeIf { it > 0 }
+            }
+        }
+
+        listOf("duration", "runtime", "runTime", "time", "length", "playTime", "videoDuration").forEach { key ->
+            val raw = map[key] ?: return@forEach
+            val num = toLong(raw)
+            if (num != null && num > 0) {
+                val minutes = if (num >= secondThreshold) (num / 60L).toInt() else num.toInt()
+                if (minutes > 0) return minutes
+            }
+            if (raw is String) {
+                parseDurationStringMinutes(raw)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun parseSearchQuality(raw: String?): SearchQuality? {
+        val text = raw?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        val lower = text.lowercase(Locale.ROOT)
+        return when {
+            lower.contains("2160") || lower.contains("4k") || lower.contains("uhd") -> SearchQuality.FourK
+            lower.contains("hdcam") || lower.contains("hd-cam") -> SearchQuality.HdCam
+            lower.contains("cam") -> SearchQuality.Cam
+            lower.contains("telesync") || Regex("""\bts\b""").containsMatchIn(lower) -> SearchQuality.Telesync
+            lower.contains("bluray") || lower.contains("blu-ray") || lower.contains("bdrip") || lower.contains("brrip") -> SearchQuality.BlueRay
+            lower.contains("webrip") || lower.contains("web-dl") || lower.contains("webdl") -> SearchQuality.WebRip
+            lower.contains("1080") || lower.contains("fhd") || lower.contains("full hd") || lower.contains("720") || Regex("""\bhd\b""").containsMatchIn(lower) -> SearchQuality.HD
+            lower.contains("480") || lower.contains("360") || Regex("""\bsd\b""").containsMatchIn(lower) -> SearchQuality.SD
+            else -> getQualityFromString(text)
+        }
+    }
+
+    private fun extractQualityFromSubject(s: Map<*, *>, resource: Map<*, *>? = null): SearchQuality? {
+        val candidates = mutableListOf<String>()
+        listOf("quality", "resolutions", "resolution", "clarity", "corner", "badge", "tag", "label", "version").forEach { key ->
+            when (val v = s[key]) {
+                is String -> if (v.isNotBlank()) candidates.add(v)
+                is List<*> -> v.forEach { item ->
+                    item?.toString()?.takeIf { it.isNotBlank() }?.let { candidates.add(it) }
+                }
+                is Map<*, *> -> listOf("text", "name", "label", "value").forEach { subKey ->
+                    v[subKey]?.toString()?.takeIf { it.isNotBlank() }?.let { candidates.add(it) }
+                }
+            }
+        }
+        resource?.let { r ->
+            listOf("quality", "resolutions", "resolution").forEach { key ->
+                r[key]?.toString()?.takeIf { it.isNotBlank() }?.let { candidates.add(it) }
+            }
+        }
+        return candidates.firstNotNullOfOrNull { parseSearchQuality(it) }
+    }
+
+    private fun extractEpisodeCount(s: Map<*, *>): Int? {
+        listOf(
+            "episodeCount", "epCount", "maxEp", "totalEp", "totalEpisodes",
+            "episodesCount", "latestEp", "updateEp", "currentEp", "episodeNum"
+        ).forEach { key ->
+            toInt(s[key])?.takeIf { it > 0 }?.let { return it }
+        }
+
+        val resource = s["resource"] as? Map<*, *>
+        val seasons = ((resource?.get("seasons") ?: s["seasons"]) as? List<*>)
+            ?.mapNotNull { it as? Map<*, *> }
+        if (!seasons.isNullOrEmpty()) {
+            val total = seasons.sumOf { season ->
+                val allEp = season["allEp"]?.toString()
+                if (!allEp.isNullOrBlank()) {
+                    allEp.split(',').count { it.trim().toIntOrNull() != null }
+                } else {
+                    toInt(season["maxEp"]) ?: 0
+                }
+            }
+            if (total > 0) return total
+        }
+
+        listOf("corner", "badge", "label", "updateText", "epText", "subTitle").forEach { key ->
+            val raw = when (val v = s[key]) {
+                is String -> v
+                is Map<*, *> -> v["text"]?.toString() ?: v["label"]?.toString()
+                else -> null
+            } ?: return@forEach
+            val ep = Regex("""(\d+)\s*(?:ep|eps|episode|episodes)\b""", RegexOption.IGNORE_CASE)
+                .find(raw)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            if (ep != null && ep > 0) return ep
+        }
+        return null
+    }
+
+    private fun dubCategoryFromMap(dub: Map<*, *>): MovieboxPlayback.AudioCategory {
+        val langs = listOf("lanName", "lan", "language")
+            .mapNotNull { dub[it]?.toString()?.trim()?.takeIf { s -> s.isNotBlank() } }
+        return langs
+            .map { MovieboxPlayback.audioCategory(it) }
+            .distinct()
+            .singleOrNull() ?: MovieboxPlayback.AudioCategory.UNSUPPORTED
+    }
+
+    private data class DubAnalysis(
+        val primarySubjectId: String,
+        val dubbedSubjectId: String?,
+        val hasSub: Boolean,
+        val hasDub: Boolean,
+    )
+
+    private fun analyzeDubs(
+        dubs: List>,
+        fallbackSubjectId: String,
+        title: String,
+        subtitlesField: Any? = null
+    ): DubAnalysis {
+        val numericIdRegex = Regex("[0-9]+")
+        fun validId(m: Map<*, *>?): String? =
+            m?.get("subjectId")?.toString()?.trim()?.takeIf { it.matches(numericIdRegex) }
+
+        val primaryEntry = dubs.firstOrNull { validId(it) == fallbackSubjectId }
+            ?: dubs.firstOrNull { toInt(it["type"]) == 0 }
+            ?: dubs.firstOrNull { toInt(it["type"]) == 5 }
+            ?: dubs.firstOrNull { dubCategoryFromMap(it) == MovieboxPlayback.AudioCategory.ORIGINAL }
+
+        val primaryId = validId(primaryEntry) ?: fallbackSubjectId
+
+        val dubbedEntry = dubs.firstOrNull { dub ->
+            val id = validId(dub)
+            id != null && id != primaryId &&
+                dubCategoryFromMap(dub) == MovieboxPlayback.AudioCategory.INDONESIAN
+        } ?: dubs.firstOrNull { dub ->
+            val id = validId(dub)
+            id != null && id != primaryId &&
+                dubCategoryFromMap(dub) == MovieboxPlayback.AudioCategory.ENGLISH
+        }
+
+        val dubbedId = validId(dubbedEntry)
+        val titleSuggestsDub = Regex("""\b(?:dub|dubbed|dubbing|sulih\s*suara)\b""", RegexOption.IGNORE_CASE)
+            .containsMatchIn(title)
+        val hasDub = dubbedId != null ||
+            dubs.any {
+                val cat = dubCategoryFromMap(it)
+                cat == MovieboxPlayback.AudioCategory.INDONESIAN || cat == MovieboxPlayback.AudioCategory.ENGLISH
+            } ||
+            titleSuggestsDub
+
+        val hasExplicitSubtitles = when (subtitlesField) {
+            is String -> subtitlesField.isNotBlank()
+            is List<*> -> subtitlesField.isNotEmpty()
+            else -> false
+        }
+        val isDubOnly = titleSuggestsDub &&
+            dubs.none {
+                toInt(it["type"]) == 0 ||
+                    dubCategoryFromMap(it) == MovieboxPlayback.AudioCategory.ORIGINAL
+            } &&
+            !hasExplicitSubtitles
+        val hasSub = hasExplicitSubtitles || !isDubOnly
+
+        return DubAnalysis(
+            primarySubjectId = primaryId,
+            dubbedSubjectId = dubbedId,
+            hasSub = hasSub,
+            hasDub = hasDub,
+        )
+    }
+
+    private fun parseShowStatus(
+        subject: Map<*, *>,
+        resource: Map<*, *>?,
+        seasons: List>
+    ): ShowStatus? {
+        val booleanKeys = listOf(
+            "isCompleted" to true,
+            "isEnd" to true,
+            "ended" to true,
+            "isFinished" to true,
+            "finished" to true,
+            "completed" to true,
+            "isOngoing" to false,
+        )
+        for (container in listOfNotNull(subject, resource, seasons.lastOrNull())) {
+            for ((key, trueMeansCompleted) in booleanKeys) {
+                val flag = container[key] as? Boolean ?: continue
+                return if (flag == trueMeansCompleted) ShowStatus.Completed else ShowStatus.Ongoing
+            }
+        }
+
+        val textCandidates = mutableListOf<String>()
+        val statusKeys = listOf(
+            "showStatus", "airStatus", "releaseStatus", "updateStatus",
+            "seriesStatus", "status", "corner", "badge", "label", "updateText"
+        )
+        for (container in listOfNotNull(subject, resource)) {
+            for (key in statusKeys) {
+                when (val v = container[key]) {
+                    is String -> if (v.isNotBlank()) textCandidates.add(v)
+                    is Map<*, *> -> listOf("text", "label", "name").forEach { sub ->
+                        v[sub]?.toString()?.takeIf { it.isNotBlank() }?.let { textCandidates.add(it) }
+                    }
+                }
+            }
+        }
+
+        for (candidate in textCandidates) {
+            val lower = candidate.trim().lowercase(Locale.ROOT)
+            when {
+                listOf("ongoing", "airing", "returning", "updating", "on air", "in production", "unfinished")
+                    .any { lower.contains(it) } -> return ShowStatus.Ongoing
+                listOf("completed", "complete", "ended", "finished", "tamat", "canceled", "cancelled")
+                    .any { lower.contains(it) } -> return ShowStatus.Completed
+            }
+        }
+
+        val totalEp = listOf("totalEp", "totalEpisodes", "episodeCount")
+            .firstNotNullOfOrNull { toInt(subject[it] ?: resource?.get(it)) }
+            ?.takeIf { it > 0 }
+        val maxEp = seasons.maxOfOrNull { toInt(it["maxEp"]) ?: 0 }?.takeIf { it > 0 }
+        if (totalEp != null && maxEp != null) {
+            return if (maxEp >= totalEp) ShowStatus.Completed else ShowStatus.Ongoing
+        }
+
+        return null
+    }
+
+    private fun parseContentRating(subject: Map<*, *>): String? {
+        val ignored = setOf("", "0", "null", "n/a", "none", "unrated", "not rated")
+        return listOf(
+            "contentRating", "certification", "ageRating", "rated",
+            "maturityRating", "mpaaRating", "ratingAge", "ageLimit",
+            "pgRating", "parentalRating"
+        ).firstNotNullOfOrNull { key ->
+            subject[key]?.toString()?.trim()?.takeIf { it.lowercase(Locale.ROOT) !in ignored }
+        }
+    }
+
+    private fun parseActors(subject: Map<*, *>, data: Map<*, *>): List<ActorData> {
+        val rawList = listOf(
+            data["stars"],
+            subject["stars"],
+            data["actors"],
+            subject["actors"],
+            data["casts"],
+            subject["casts"],
+            subject["cast"],
+            data["credits"],
+            subject["credits"],
+        ).firstNotNullOfOrNull { candidate ->
+            (candidate as? List<*>)?.takeIf { it.isNotEmpty() }
+        } ?: return emptyList()
+
+        val crewKeywords = listOf("director", "sutradara", "writer", "screenwriter", "producer", "penulis")
+        return rawList.mapNotNull { entry ->
+            val m = entry as? Map<*, *> ?: return@mapNotNull null
+            val actorName = listOf("name", "actorName", "starName", "fullName", "title")
+                .firstNotNullOfOrNull { m[it]?.toString()?.trim()?.takeIf { v -> v.isNotBlank() } }
+                ?: return@mapNotNull null
+            val roleName = listOf("character", "role", "roleName", "characterName", "as")
+                .firstNotNullOfOrNull { m[it]?.toString()?.trim()?.takeIf { v -> v.isNotBlank() } }
+            val jobHint = listOf("job", "department", "staffType")
+                .firstNotNullOfOrNull { m[it]?.toString()?.trim()?.lowercase(Locale.ROOT) }
+                .orEmpty()
+            if (roleName == null && crewKeywords.any { jobHint.contains(it) }) return@mapNotNull null
+
+            val actorImage = listOf("avatarUrl", "avatar", "photo", "image", "profilePath", "img", "cover")
+                .firstNotNullOfOrNull { extractImageUrl(m[it]) }
+
+            ActorData(
+                actor = Actor(actorName, actorImage),
+                roleString = roleName,
+            )
+        }.distinctBy { it.actor.name to it.roleString }
+    }
+
+    private fun extractTrailerFromMap(map: Map<*, *>): String? {
+        val trailerObj = map["trailer"] as? Map<*, *>
+        if (trailerObj != null) {
+            val videoAddr = (trailerObj["videoAddress"] ?: trailerObj["VideoAddress"]) as? Map<*, *>
+            val nestedUrl = videoAddr?.get("url")?.toString()?.trim()
+            if (!nestedUrl.isNullOrBlank() && MovieboxPlayback.http(nestedUrl) && !MovieboxPlayback.notice(nestedUrl)) {
+                return nestedUrl
+            }
+            val directUrl = trailerObj["url"]?.toString()?.trim()
+            if (!directUrl.isNullOrBlank() && MovieboxPlayback.http(directUrl) && !MovieboxPlayback.notice(directUrl)) {
+                return directUrl
+            }
+        }
+        listOf("trailerUrl", "trailerLink", "previewUrl").forEach { key ->
+            val raw = map[key]?.toString()?.trim()
+            if (!raw.isNullOrBlank() && MovieboxPlayback.http(raw) && !MovieboxPlayback.notice(raw)) {
+                return raw
+            }
+        }
+        return null
+    }
+
+    private suspend fun resolveTrailerUrl(
+        detailPath: String,
+        subjectId: String,
+        subject: Map<*, *>,
+        data: Map<*, *>
+    ): String? {
+        extractTrailerFromMap(subject)?.let { return it }
+        extractTrailerFromMap(data)?.let { return it }
+        if (!subjectId.matches(Regex("[0-9]{1,24}")) || detailPath.isBlank()) return null
+
+        val candidatePages = listOf(
+            "$mainUrl/movies/$detailPath",
+            "${MovieboxPlayback.WEB_PAGE_HOST}/movies/$detailPath",
+        ).distinct()
+
+        for (pageUrl in candidatePages) {
+            val html = try {
+                app.get(
+                    pageUrl,
+                    headers = mapOf(
+                        "User-Agent" to MovieboxPlayback.WEB_UA,
+                        "Referer" to "$mainUrl/",
+                    ),
+                    timeout = 5
+                ).text
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            } ?: continue
+
+            playbackContext.trailerUrl(html, subjectId)?.let { return it }
+        }
+        return null
+    }
+
+    private fun parseDateMillis(raw: Any?): Long? {
+        if (raw == null) return null
+        toLong(raw)?.let { num ->
+            return when {
+                num >= 1_000_000_000_000L -> num
+                num >= 100_000_000L -> num * 1000L
+                else -> null
+            }
+        }
+
+        val text = raw.toString().trim()
+        if (text.isBlank()) return null
+
+        val patterns = listOf(
+            "yyyy-MM-dd'T'HH:mm:ss.SSS" to true,
+            "yyyy-MM-dd'T'HH:mm:ss" to true,
+            "yyyy-MM-dd HH:mm:ss" to false,
+            "yyyy-MM-dd" to false,
+            "yyyy/MM/dd" to false,
+            "MMM dd, yyyy" to false,
+            "dd MMM yyyy" to false,
+        )
+        val trimmedIso = text.removeSuffix("Z").replace(Regex("""[+-]\d{2}:\d{2}$"""), "")
+        val isUtc = text.endsWith("Z")
+        for ((pattern, useIso) in patterns) {
+            try {
+                val sdf = SimpleDateFormat(pattern, Locale.US)
+                sdf.isLenient = false
+                sdf.timeZone = if (useIso && isUtc) TimeZone.getTimeZone("UTC") else TimeZone.getTimeZone("Asia/Jakarta")
+                val target = if (useIso) trimmedIso else text
+                val parsed = sdf.parse(target)
+                if (parsed != null) return parsed.time
+            } catch (_: Exception) {
+            }
+        }
+        return null
+    }
+
+    private fun collectEpisodeMetaMap(
+        data: Map<*, *>,
+        resource: Map<*, *>?,
+        seasons: List>
+    ): Map<Pair<Int, Int>, Map<*, *>> {
+        val result = linkedMapOf<Pair<Int, Int>, Map<*, *>>()
+
+        fun indexList(list: List<*>?, defaultSeason: Int) {
+            list?.forEach { raw ->
+                val epObj = raw as? Map<*, *> ?: return@forEach
+                val seNo = toInt(epObj["se"] ?: epObj["season"] ?: epObj["seasonNumber"]) ?: defaultSeason
+                val epNo = toInt(
+                    epObj["ep"] ?: epObj["episode"] ?: epObj["episodeNumber"] ?: epObj["num"] ?: epObj["index"]
+                ) ?: return@forEach
+                if (epNo > 0) result.putIfAbsent(seNo to epNo, epObj)
+            }
+        }
+
+        seasons.forEach { s ->
+            val seNo = toInt(s["se"]) ?: 1
+            listOf("episodes", "episodeList", "epList", "items", "list").forEach { key ->
+                indexList(s[key] as? List<*>, seNo)
+            }
+        }
+
+        listOf("episodes", "episodeList", "epList").forEach { key ->
+            indexList(resource?.get(key) as? List<*>, 1)
+            indexList(data[key] as? List<*>, 1)
+        }
+
+        return result
+    }
+
+    private fun buildEpisodeList(
+        detailPath: String,
+        targetSubjectId: String,
+        seasons: List>,
+        epMetaMap: Map<Pair<Int, Int>, Map<*, *>>,
+    ): List<Episode> {
+        val episodes = mutableListOf<Episode>()
+        seasons.forEach { s ->
+            val seasonNo = toInt(s["se"]) ?: return@forEach
+            val seasonDisplay = if (seasonNo > 0) seasonNo else 1
+            val allEp = s["allEp"]?.toString()
+            val eps = if (!allEp.isNullOrBlank()) {
+                allEp.split(',').mapNotNull { it.trim().toIntOrNull() }
+            } else {
+                val max = toInt(s["maxEp"]) ?: 0
+                if (max > 0) (1..max).toList() else emptyList()
+            }
+
+            eps.forEach { ep ->
+                val epMeta = epMetaMap[seasonNo to ep] ?: epMetaMap[seasonDisplay to ep]
+                val epTitle = epMeta?.let { m ->
+                    listOf("title", "name", "epName", "episodeName")
+                        .firstNotNullOfOrNull { m[it]?.toString()?.trim()?.takeIf { t -> t.isNotBlank() } }
+                } ?: "Episode $ep"
+                val epPoster = epMeta?.let { m ->
+                    listOf("thumbnail", "still", "stillPath", "cover", "poster", "image", "img", "thumb", "snapshot", "pic", "banner")
+                        .firstNotNullOfOrNull { extractImageUrl(m[it]) }
+                }
+                val epRunTime = extractDurationMinutes(epMeta, isEpisode = true)
+                val epDesc = epMeta?.let { m ->
+                    listOf("description", "overview", "synopsis", "plot", "summary", "intro", "desc")
+                        .firstNotNullOfOrNull { m[it]?.toString()?.trim()?.takeIf { d -> d.isNotBlank() } }
+                }
+                val epRating = epMeta?.let { m ->
+                    listOf("imdbRatingValue", "rating", "score", "voteAverage", "rate", "imdbRating")
+                        .firstNotNullOfOrNull { toDouble(m[it])?.takeIf { r -> r > 0.0 } }
+                }
+                val epDateMillis = epMeta?.let { m ->
+                    listOf("releaseDate", "airDate", "air_date", "release_date", "publishDate", "pubDate", "date", "createTime", "updateTime")
+                        .firstNotNullOfOrNull { parseDateMillis(m[it]) }
+                }
+
+                episodes.add(
+                    newEpisode("$mainUrl/moviesDetail/$detailPath?sid=$targetSubjectId&se=$seasonNo&ep=$ep") {
+                        this.season = seasonDisplay
+                        this.episode = ep
+                        this.name = epTitle
+                        this.posterUrl = epPoster
+                        this.runTime = epRunTime
+                        this.description = epDesc
+                        this.score = epRating?.let { Score.from10(it) }
+                        this.date = epDateMillis
+                    }
+                )
+            }
+        }
+        return episodes
+    }
+
+    private fun toSubjectList(raw: String): List> {
+        val root = tryParseJson>(raw) ?: return emptyList()
         val data = root["data"] as? Map<*, *> ?: return emptyList()
         val list = (data["subjectList"] ?: data["items"]) as? List<*> ?: return emptyList()
         return list.mapNotNull { it as? Map<String, Any?> }
@@ -164,23 +700,42 @@ class MovieBox : MainAPI() {
     private fun toSearchResponseFromSubject(s: Map<String, Any?>): SearchResponse? {
         val path = s["detailPath"]?.toString()?.ifBlank { null } ?: return null
         val title = s["title"]?.toString()?.ifBlank { null } ?: return null
+        val subjectId = s["subjectId"]?.toString().orEmpty()
         val subjectType = toInt(s["subjectType"])
-        val tvType = toTvType(subjectType)
-        val cover = (s["cover"] as? Map<*, *>)?.get("url")?.toString()
-        val imdbRating = s["imdbRatingValue"]?.toString()?.toDoubleOrNull()
+        val genre = s["genre"]?.toString()
+        val tvType = toTvType(subjectType, genre)
+        val cover = extractImageUrl(s["cover"])
+        val imdbRating = toDouble(s["imdbRatingValue"])?.takeIf { it > 0.0 }
+        val year = s["releaseDate"]?.toString()?.take(4)?.toIntOrNull()
+            ?: toInt(s["year"])?.takeIf { it > 0 }
+        val displayTitle = formatTitleWithYear(title, year)
+        val epCount = extractEpisodeCount(s)
+        val dubs = (s["dubs"] as? List<*>)?.mapNotNull { it as? Map<*, *> }.orEmpty()
 
         return when (tvType) {
-            TvType.TvSeries -> newTvSeriesSearchResponse(title, "$mainUrl/moviesDetail/$path", TvType.TvSeries) {
+            TvType.TvSeries -> newAnimeSearchResponse(displayTitle, "$mainUrl/moviesDetail/$path", TvType.TvSeries) {
                 this.posterUrl = cover
-                this.score = Score.from10(imdbRating)
+                this.year = year
+                this.score = imdbRating?.let { Score.from10(it) }
+                if (epCount != null && epCount > 0) {
+                    addDubStatus(DubStatus.Subbed, epCount)
+                }
             }
-            TvType.Anime -> newAnimeSearchResponse(title, "$mainUrl/moviesDetail/$path", TvType.Anime) {
-                this.posterUrl = cover
-                this.score = Score.from10(imdbRating)
+            TvType.Anime -> {
+                val dubInfo = analyzeDubs(dubs, subjectId, title, s["subtitles"])
+                newAnimeSearchResponse(displayTitle, "$mainUrl/moviesDetail/$path", TvType.Anime) {
+                    this.posterUrl = cover
+                    this.year = year
+                    this.score = imdbRating?.let { Score.from10(it) }
+                    if (dubInfo.hasSub) addDubStatus(DubStatus.Subbed, epCount)
+                    if (dubInfo.hasDub) addDubStatus(DubStatus.Dubbed, epCount)
+                }
             }
-            else -> newMovieSearchResponse(title, "$mainUrl/moviesDetail/$path", TvType.Movie) {
+            else -> newMovieSearchResponse(displayTitle, "$mainUrl/moviesDetail/$path", TvType.Movie) {
                 this.posterUrl = cover
-                this.score = Score.from10(imdbRating)
+                this.year = year
+                this.score = imdbRating?.let { Score.from10(it) }
+                this.quality = extractQualityFromSubject(s, s["resource"] as? Map<*, *>)
             }
         }
     }
@@ -214,7 +769,7 @@ class MovieBox : MainAPI() {
                 "Authorization" to "Bearer $token",
                 "X-Request-Lang" to "en"
             )
-            val allItems = mutableListOf<Map<String, Any?>>()
+            val allItems = mutableListOf>()
             var page = 1
             val maxPages = 10
             var hasMore = true
@@ -222,7 +777,7 @@ class MovieBox : MainAPI() {
             while (page <= maxPages && hasMore) {
                 val body = """{"keyword":"$query","page":$page,"perPage":28,"subjectType":0}"""
                 val raw = app.post("$apiBase/wefeed-h5api-bff/subject/search", json = JsonAsString(body), headers = headers, referer = "$mainUrl/").text ?: ""
-                val root = tryParseJson<Map<String, Any?>>(raw)
+                val root = tryParseJson>(raw)
                 val data = root?.get("data") as? Map<*, *> ?: break
                 val pager = data["pager"] as? Map<*, *>
                 hasMore = pager?.get("hasMore") as? Boolean ?: false
@@ -254,7 +809,7 @@ class MovieBox : MainAPI() {
     private suspend fun fetchDetailData(detailPath: String): Map<*, *>? {
         try {
             val raw = apiGetWithToken("/wefeed-h5api-bff/detail?detailPath=$detailPath")
-            val data = tryParseJson<Map<String, Any?>>(raw)?.get("data") as? Map<*, *>
+            val data = tryParseJson>(raw)?.get("data") as? Map<*, *>
             if (data != null && data["subject"] is Map<*, *>) return data
         } catch (_: Exception) {}
 
@@ -263,7 +818,7 @@ class MovieBox : MainAPI() {
                 "$playApiBase/wefeed-h5-bff/web/subject/detail?detailPath=$detailPath",
                 headers = baseHeaders + mapOf("Referer" to "https://123movienow.cc/")
             ).text
-            val fallbackData = tryParseJson<Map<String, Any?>>(fallbackRaw)?.get("data") as? Map<*, *>
+            val fallbackData = tryParseJson>(fallbackRaw)?.get("data") as? Map<*, *>
             if (fallbackData != null && fallbackData["subject"] is Map<*, *>) fallbackData else null
         } catch (_: Exception) {
             null
@@ -278,65 +833,111 @@ class MovieBox : MainAPI() {
 
         val title = subject["title"]?.toString() ?: throw ErrorLoadingException("Title not found")
         val subjectId = subject["subjectId"]?.toString().orEmpty()
-        val tvType = toTvType(toInt(subject["subjectType"]))
-        val imdbRating = subject["imdbRatingValue"]?.toString()?.toDoubleOrNull()
+        val genreRaw = subject["genre"]?.toString()
+        val tvType = toTvType(toInt(subject["subjectType"]), genreRaw)
+        val imdbRating = toDouble(subject["imdbRatingValue"])?.takeIf { it > 0.0 }
         val plot = subject["description"]?.toString()
-        val poster = (subject["cover"] as? Map<*, *>)?.get("url")?.toString()
-        val tags = subject["genre"]?.toString()?.split(",")?.map { it.trim() }?.filter { it.isNotBlank() }.orEmpty()
+        val poster = extractImageUrl(subject["cover"])
+        val tags = genreRaw?.split(",")?.map { it.trim() }?.filter { it.isNotBlank() }.orEmpty()
         val year = subject["releaseDate"]?.toString()?.take(4)?.toIntOrNull()
+            ?: toInt(subject["year"])?.takeIf { it > 0 }
+        val displayTitle = formatTitleWithYear(title, year)
         val dubs = (subject["dubs"] as? List<*>)?.mapNotNull { it as? Map<*, *> }.orEmpty()
+        val contentRating = parseContentRating(subject)
+        val actors = parseActors(subject, data)
+        val trailerUrl = resolveTrailerUrl(detailPath, subjectId, subject, data)
+        val isRawTrailer = trailerUrl?.substringBefore('?')?.lowercase(Locale.ROOT)?.let { p ->
+            listOf(".mp4", ".m3u8", ".mpd", ".mkv", ".webm").any { p.endsWith(it) }
+        } ?: false
 
         val seasons = (resource?.get("seasons") as? List<*>)
             ?.mapNotNull { it as? Map<*, *> }
             .orEmpty()
 
-        val isSeriesLike = seasons.isNotEmpty() && (toInt(seasons.first()["maxEp"]) ?: 0) > 1
+        val hasPositiveSeasonWithEp = seasons.any { s ->
+            val seNo = toInt(s["se"]) ?: 0
+            val maxEp = toInt(s["maxEp"]) ?: 0
+            val allEp = s["allEp"]?.toString()
+            seNo > 0 && (maxEp >= 1 || !allEp.isNullOrBlank())
+        }
+        val isSeriesLike =
+            tvType == TvType.TvSeries ||
+            tvType == TvType.Anime ||
+            seasons.size > 1 ||
+            hasPositiveSeasonWithEp ||
+            seasons.any { (toInt(it["maxEp"]) ?: 0) > 1 }
 
         if (isSeriesLike) {
-            val episodes = mutableListOf<Episode>()
+            val dubInfo = analyzeDubs(dubs, subjectId, title, subject["subtitles"])
+            val epMetaMap = collectEpisodeMetaMap(data, resource, seasons)
+            val primaryEpisodes = buildEpisodeList(detailPath, dubInfo.primarySubjectId, seasons, epMetaMap)
+            val showStatus = parseShowStatus(subject, resource, seasons)
+            val resolvedType = if (tvType == TvType.Anime) TvType.Anime else TvType.TvSeries
 
-            val primaryDubs = dubs.filter { it["type"] as? Int == 5 || it["type"] as? Int == 0 }
-            val primaryDub = primaryDubs.firstOrNull()
-            val dubSubjectId = primaryDub?.get("subjectId")?.toString() ?: subjectId
-
-            seasons.forEach { s ->
-                val seasonNo = toInt(s["se"]) ?: return@forEach
-                val allEp = s["allEp"]?.toString()
-                val eps = if (!allEp.isNullOrBlank()) {
-                    allEp.split(',').mapNotNull { it.trim().toIntOrNull() }
-                } else {
-                    val max = toInt(s["maxEp"]) ?: 0
-                    (1..max).toList()
-                }
-
-                eps.forEach { ep ->
-                    episodes.add(newEpisode("$mainUrl/moviesDetail/$detailPath?sid=$dubSubjectId&se=$seasonNo&ep=$ep") {
-                        this.season = seasonNo
-                        this.episode = ep
-                        this.name = "Episode $ep"
-                    })
+            if (resolvedType == TvType.Anime) {
+                return newAnimeLoadResponse(displayTitle, url, TvType.Anime) {
+                    this.posterUrl = poster
+                    this.plot = plot
+                    this.tags = tags
+                    this.year = year
+                    this.score = imdbRating?.let { Score.from10(it) }
+                    this.showStatus = showStatus
+                    this.contentRating = contentRating
+                    if (actors.isNotEmpty()) this.actors = actors
+                    if (!trailerUrl.isNullOrBlank()) {
+                        addTrailer(trailerUrl, referer = "$mainUrl/", addRaw = isRawTrailer)
+                    }
+                    if (dubInfo.dubbedSubjectId != null) {
+                        val dubbedEpisodes = buildEpisodeList(detailPath, dubInfo.dubbedSubjectId, seasons, epMetaMap)
+                        addEpisodes(DubStatus.Subbed, primaryEpisodes)
+                        addEpisodes(DubStatus.Dubbed, dubbedEpisodes)
+                    } else if (dubInfo.hasDub && !dubInfo.hasSub) {
+                        addEpisodes(DubStatus.Dubbed, primaryEpisodes)
+                    } else {
+                        addEpisodes(DubStatus.Subbed, primaryEpisodes)
+                    }
                 }
             }
 
-            return newTvSeriesLoadResponse(title, url, tvType, episodes) {
+            return newTvSeriesLoadResponse(displayTitle, url, TvType.TvSeries, primaryEpisodes) {
                 this.posterUrl = poster
                 this.plot = plot
                 this.tags = tags
                 this.year = year
-                this.score = Score.from10(imdbRating)
+                this.score = imdbRating?.let { Score.from10(it) }
+                this.showStatus = showStatus
+                this.contentRating = contentRating
+                if (actors.isNotEmpty()) this.actors = actors
+                if (!trailerUrl.isNullOrBlank()) {
+                    addTrailer(trailerUrl, referer = "$mainUrl/", addRaw = isRawTrailer)
+                }
             }
         }
 
         val firstSeason = seasons.firstOrNull()
         val defaultSe = toInt(firstSeason?.get("se")) ?: 0
         val defaultEp = if ((toInt(firstSeason?.get("maxEp")) ?: 0) >= 1) 1 else 0
+        val movieDuration = extractDurationMinutes(subject, isEpisode = false)
+            ?: extractDurationMinutes(resource, isEpisode = false)
+            ?: extractDurationMinutes(firstSeason, isEpisode = false)
 
-        return newMovieLoadResponse(title, url, tvType, "$mainUrl/movies/$detailPath?id=$subjectId&type=/movie/detail&detailSe=$defaultSe&detailEp=$defaultEp&lang=en") {
+        return newMovieLoadResponse(
+            displayTitle,
+            url,
+            tvType,
+            "$mainUrl/movies/$detailPath?id=$subjectId&type=/movie/detail&detailSe=$defaultSe&detailEp=$defaultEp&lang=en"
+        ) {
             this.posterUrl = poster
             this.plot = plot
             this.tags = tags
             this.year = year
-            this.score = Score.from10(imdbRating)
+            this.score = imdbRating?.let { Score.from10(it) }
+            this.duration = movieDuration
+            this.contentRating = contentRating
+            if (actors.isNotEmpty()) this.actors = actors
+            if (!trailerUrl.isNullOrBlank()) {
+                addTrailer(trailerUrl, referer = "$mainUrl/", addRaw = isRawTrailer)
+            }
         }
     }
 
