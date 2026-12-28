@@ -36,6 +36,9 @@ import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import com.lagradost.nicehttp.JsonAsString
 
+private typealias JsonMap = Map<String, Any?>
+private typealias RawMap = Map<*, *>
+
 class MovieBox : MainAPI() {
     override var mainUrl = "https://themoviebox.org"
     private val apiBase = "https://h5-api.aoneroom.com"
@@ -116,7 +119,7 @@ class MovieBox : MainAPI() {
         )
         val resp = app.get("$apiBase/wefeed-h5api-bff/home?host=themoviebox.org", headers = headers, referer = "$mainUrl/")
         val xUser = resp.headers["x-user"] ?: ""
-        val token = tryParseJson>(xUser)?.get("token")?.toString()
+        val token = tryParseJson<JsonMap>(xUser)?.get("token")?.toString()
         if (!token.isNullOrBlank()) {
             bearerToken = token
         }
@@ -200,7 +203,7 @@ class MovieBox : MainAPI() {
         return (hours * 60 + minutes).takeIf { it > 0 }
     }
 
-    private fun extractActors(data: Map<*, *>, subject: Map<*, *>): List<ActorData> {
+    private fun extractActors(data: RawMap, subject: RawMap): List<ActorData> {
         val rawList = listOf(
             data["stars"], subject["stars"],
             data["cast"], subject["cast"],
@@ -210,7 +213,7 @@ class MovieBox : MainAPI() {
         } ?: return emptyList()
 
         return rawList.mapNotNull { entry ->
-            val m = entry as? Map<*, *> ?: return@mapNotNull null
+            val m = entry as? RawMap ?: return@mapNotNull null
             val actorName = listOf("name", "staffName", "fullName")
                 .firstNotNullOfOrNull { key ->
                     m[key]?.toString()?.trim()?.takeIf { it.isNotBlank() && !it.equals("null", true) }
@@ -225,7 +228,7 @@ class MovieBox : MainAPI() {
                 .firstNotNullOfOrNull { key ->
                     val rawAvatar = m[key]
                     val avatarUrl = when (rawAvatar) {
-                        is Map<*, *> -> rawAvatar["url"]?.toString()
+                        is RawMap -> rawAvatar["url"]?.toString()
                         else -> rawAvatar?.toString()
                     }?.trim()
                     avatarUrl?.takeIf { MovieboxPlayback.http(it) }
@@ -237,7 +240,7 @@ class MovieBox : MainAPI() {
         }.distinctBy { it.actor.name to it.roleString }
     }
 
-    private fun isSupportedDubEntry(dub: Map<*, *>): Boolean {
+    private fun isSupportedDubEntry(dub: RawMap): Boolean {
         val langs = listOf("lanName", "lan", "language")
             .mapNotNull { key ->
                 dub[key]?.toString()?.trim()?.takeIf { it.isNotBlank() && !it.equals("null", true) }
@@ -246,7 +249,7 @@ class MovieBox : MainAPI() {
         return langs.any { MovieboxPlayback.audioCategory(it) != MovieboxPlayback.AudioCategory.UNSUPPORTED }
     }
 
-    private fun resolvePrimaryDubSubjectId(dubs: List>, fallbackSubjectId: String): String {
+    private fun resolvePrimaryDubSubjectId(dubs: List<RawMap>, fallbackSubjectId: String): String {
         val validDubs = dubs.mapNotNull { dub ->
             val sid = dub["subjectId"]?.toString()?.trim()?.takeIf { it.matches(Regex("[0-9]+")) }
                 ?: return@mapNotNull null
@@ -266,7 +269,7 @@ class MovieBox : MainAPI() {
         return selected?.first ?: fallbackSubjectId
     }
 
-    private fun extractTrailerFromJson(subject: Map<*, *>, data: Map<*, *>): String? {
+    private fun extractTrailerFromJson(subject: RawMap, data: RawMap): String? {
         val trailerCandidates = listOfNotNull(
             subject["trailer"],
             data["trailer"],
@@ -279,13 +282,13 @@ class MovieBox : MainAPI() {
                     val clean = candidate.trim()
                     if (MovieboxPlayback.http(clean) && !MovieboxPlayback.notice(clean)) return clean
                 }
-                is Map<*, *> -> {
+                is RawMap -> {
                     val directUrl = candidate["url"]?.toString()?.trim()
                     if (!directUrl.isNullOrBlank() && MovieboxPlayback.http(directUrl) && !MovieboxPlayback.notice(directUrl)) {
                         return directUrl
                     }
                     for (videoKey in listOf("videoAddress", "VideoAddress")) {
-                        val video = candidate[videoKey] as? Map<*, *> ?: continue
+                        val video = candidate[videoKey] as? RawMap ?: continue
                         val url = video["url"]?.toString()?.trim()
                         if (!url.isNullOrBlank() && MovieboxPlayback.http(url) && !MovieboxPlayback.notice(url)) {
                             return url
@@ -300,8 +303,8 @@ class MovieBox : MainAPI() {
     private suspend fun fetchTrailerUrl(
         detailPath: String,
         subjectId: String,
-        subject: Map<*, *>,
-        data: Map<*, *>,
+        subject: RawMap,
+        data: RawMap,
     ): Pair<String, String>? {
         extractTrailerFromJson(subject, data)?.let {
             return it to "${MovieboxPlayback.WEB_PAGE_HOST}/"
@@ -347,20 +350,20 @@ class MovieBox : MainAPI() {
         else -> null
     }
 
-    private fun toSubjectList(raw: String): List> {
-        val root = tryParseJson>(raw) ?: return emptyList()
-        val data = root["data"] as? Map<*, *> ?: return emptyList()
+    private fun toSubjectList(raw: String): List<JsonMap> {
+        val root = tryParseJson<JsonMap>(raw) ?: return emptyList()
+        val data = root["data"] as? RawMap ?: return emptyList()
         val list = (data["subjectList"] ?: data["items"]) as? List<*> ?: return emptyList()
-        return list.mapNotNull { it as? Map<String, Any?> }
+        return list.mapNotNull { it as? JsonMap }
     }
 
-    private fun toSearchResponseFromSubject(s: Map<String, Any?>): SearchResponse? {
+    private fun toSearchResponseFromSubject(s: JsonMap): SearchResponse? {
         val path = s["detailPath"]?.toString()?.ifBlank { null } ?: return null
         val title = s["title"]?.toString()?.ifBlank { null } ?: return null
         val subjectType = toInt(s["subjectType"])
         val genre = s["genre"]?.toString()
         val tvType = toTvType(subjectType, genre)
-        val cover = (s["cover"] as? Map<*, *>)?.get("url")?.toString()
+        val cover = (s["cover"] as? RawMap)?.get("url")?.toString()
         val imdbRating = s["imdbRatingValue"]?.toString()?.toDoubleOrNull()
         val year = extractYear(s["releaseDate"] ?: s["year"])
         val displayTitle = formatTitleWithYear(title, year)
@@ -413,7 +416,7 @@ class MovieBox : MainAPI() {
                 "Authorization" to "Bearer $token",
                 "X-Request-Lang" to "en"
             )
-            val allItems = mutableListOf>()
+            val allItems = mutableListOf<JsonMap>()
             var page = 1
             val maxPages = 10
             var hasMore = true
@@ -421,13 +424,13 @@ class MovieBox : MainAPI() {
             while (page <= maxPages && hasMore) {
                 val body = """{"keyword":"$query","page":$page,"perPage":28,"subjectType":0}"""
                 val raw = app.post("$apiBase/wefeed-h5api-bff/subject/search", json = JsonAsString(body), headers = headers, referer = "$mainUrl/").text ?: ""
-                val root = tryParseJson>(raw)
-                val data = root?.get("data") as? Map<*, *> ?: break
-                val pager = data["pager"] as? Map<*, *>
+                val root = tryParseJson<JsonMap>(raw)
+                val data = root?.get("data") as? RawMap ?: break
+                val pager = data["pager"] as? RawMap
                 hasMore = pager?.get("hasMore") as? Boolean ?: false
                 val items = data["items"] as? List<*> ?: emptyList<Any>()
                 if (items.isEmpty()) break
-                allItems.addAll(items.mapNotNull { it as? Map<String, Any?> })
+                allItems.addAll(items.mapNotNull { it as? JsonMap })
                 page++
             }
 
@@ -450,11 +453,11 @@ class MovieBox : MainAPI() {
             .mapNotNull { toSearchResponseFromSubject(it) }
     }
 
-    private suspend fun fetchDetailData(detailPath: String): Map<*, *>? {
+    private suspend fun fetchDetailData(detailPath: String): RawMap? {
         try {
             val raw = apiGetWithToken("/wefeed-h5api-bff/detail?detailPath=$detailPath")
-            val data = tryParseJson>(raw)?.get("data") as? Map<*, *>
-            if (data != null && data["subject"] is Map<*, *>) return data
+            val data = tryParseJson<JsonMap>(raw)?.get("data") as? RawMap
+            if (data != null && data["subject"] is RawMap) return data
         } catch (_: Exception) {}
 
         return try {
@@ -462,8 +465,8 @@ class MovieBox : MainAPI() {
                 "$playApiBase/wefeed-h5-bff/web/subject/detail?detailPath=$detailPath",
                 headers = baseHeaders + mapOf("Referer" to "https://123movienow.cc/")
             ).text
-            val fallbackData = tryParseJson>(fallbackRaw)?.get("data") as? Map<*, *>
-            if (fallbackData != null && fallbackData["subject"] is Map<*, *>) fallbackData else null
+            val fallbackData = tryParseJson<JsonMap>(fallbackRaw)?.get("data") as? RawMap
+            if (fallbackData != null && fallbackData["subject"] is RawMap) fallbackData else null
         } catch (_: Exception) {
             null
         }
@@ -472,8 +475,8 @@ class MovieBox : MainAPI() {
     override suspend fun load(url: String): LoadResponse {
         val detailPath = detailPathFromUrl(url)
         val data = fetchDetailData(detailPath) ?: throw ErrorLoadingException("Missing data")
-        val subject = data["subject"] as? Map<*, *> ?: throw ErrorLoadingException("Missing subject")
-        val resource = data["resource"] as? Map<*, *>
+        val subject = data["subject"] as? RawMap ?: throw ErrorLoadingException("Missing subject")
+        val resource = data["resource"] as? RawMap
 
         val title = subject["title"]?.toString() ?: throw ErrorLoadingException("Title not found")
         val subjectId = subject["subjectId"]?.toString().orEmpty()
@@ -482,7 +485,7 @@ class MovieBox : MainAPI() {
         val tvType = toTvType(subjectType, rawGenre)
         val imdbRating = subject["imdbRatingValue"]?.toString()?.toDoubleOrNull()
         val plot = subject["description"]?.toString()
-        val poster = (subject["cover"] as? Map<*, *>)?.get("url")?.toString()
+        val poster = (subject["cover"] as? RawMap)?.get("url")?.toString()
         val tags = rawGenre?.split(",")?.map { it.trim() }?.filter { it.isNotBlank() }.orEmpty()
         val year = extractYear(subject["releaseDate"] ?: subject["year"])
         val displayTitle = formatTitleWithYear(title, year)
@@ -499,10 +502,10 @@ class MovieBox : MainAPI() {
             val clean = it.substringBefore("?").lowercase(Locale.ROOT)
             clean.endsWith(".mp4") || clean.endsWith(".m3u8") || clean.endsWith(".mpd")
         } ?: false
-        val dubs = (subject["dubs"] as? List<*>)?.mapNotNull { it as? Map<*, *> }.orEmpty()
+        val dubs = (subject["dubs"] as? List<*>)?.mapNotNull { it as? RawMap }.orEmpty()
 
         val seasons = (resource?.get("seasons") as? List<*>)
-            ?.mapNotNull { it as? Map<*, *> }
+            ?.mapNotNull { it as? RawMap }
             .orEmpty()
 
         val hasMultipleEpisodes = seasons.size > 1 || seasons.any { s ->
@@ -874,7 +877,7 @@ class MovieBox : MainAPI() {
         val seValue = Regex("[?&](?:se|detailSe)=(\\d+)").find(data)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
         val epValue = Regex("[?&](?:ep|detailEp)=(\\d+)").find(data)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
         val detailData = fetchDetailData(detailPath)
-        val detailSubject = detailData?.get("subject") as? Map<*, *>
+        val detailSubject = detailData?.get("subject") as? RawMap
         val rawType = toInt(detailSubject?.get("subjectType")) ?: 1
         val selected = EpData(
             subjectId = subjectId,
