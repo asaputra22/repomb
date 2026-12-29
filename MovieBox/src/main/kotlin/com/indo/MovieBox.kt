@@ -408,6 +408,80 @@ class MovieBox : MainAPI() {
         return newHomePageResponse(request.name, items)
     }
 
+    private val blockedGenres = setOf("adult", "erotic")
+    private val blockedEroticRegex = Regex("""\berotic\b""", RegexOption.IGNORE_CASE)
+    private val genreMetadataKeys = listOf("genre", "genres", "tags", "tag", "category", "categories")
+    private val maxSearchDetailChecks = 40
+
+    private fun extractGenreTokens(raw: Any?): List<String> = when (raw) {
+        null -> emptyList()
+        is String -> raw
+            .split(',', ';', '/', '|')
+            .map { it.trim().lowercase(Locale.ROOT) }
+            .filter { it.isNotBlank() && it != "null" }
+        is List<*> -> raw.flatMap { entry ->
+            when (entry) {
+                is RawMap -> listOf("name", "label", "title", "genre", "value")
+                    .flatMap { key -> extractGenreTokens(entry[key]) }
+                else -> extractGenreTokens(entry)
+            }
+        }
+        is RawMap -> listOf("name", "label", "title", "genre", "value")
+            .flatMap { key -> extractGenreTokens(raw[key]) }
+        else -> emptyList()
+    }
+
+    private fun hasGenreMetadata(s: RawMap): Boolean =
+        genreMetadataKeys.any { extractGenreTokens(s[it]).isNotEmpty() }
+
+    private fun isBlockedSubject(s: RawMap): Boolean {
+        val tokens = genreMetadataKeys.flatMap { extractGenreTokens(s[it]) }
+        return tokens.any { token ->
+            token in blockedGenres || blockedEroticRegex.containsMatchIn(token)
+        }
+    }
+
+    private suspend fun filterBlockedInSearch(items: List<JsonMap>): List<JsonMap> {
+        val preFiltered = items
+            .distinctBy { it["detailPath"]?.toString() }
+            .filter { it["detailPath"]?.toString()?.isNotBlank() == true }
+            .filterNot { isBlockedSubject(it) }
+
+        // Jika respons search sudah menyertakan field genre/kategori, tidak ada request tambahan.
+        val needsDetailCheck = preFiltered.filterNot { hasGenreMetadata(it) }
+        if (needsDetailCheck.isEmpty()) return preFiltered
+
+        val blockedPaths = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+        val semaphore = Semaphore(5)
+        withTimeoutOrNull(8000L) {
+            coroutineScope {
+                needsDetailCheck.take(maxSearchDetailChecks).map { item ->
+                    val path = item["detailPath"]?.toString().orEmpty()
+                    async {
+                        semaphore.withPermit {
+                            try {
+                                val detail = fetchDetailData(path)
+                                val subject = detail?.get("subject") as? RawMap
+                                if (
+                                    (subject != null && isBlockedSubject(subject)) ||
+                                    (detail != null && isBlockedSubject(detail))
+                                ) {
+                                    blockedPaths.add(path)
+                                }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                }.forEach { it.await() }
+            }
+        }
+
+        val snapshot = synchronized(blockedPaths) { blockedPaths.toSet() }
+        return preFiltered.filterNot { it["detailPath"]?.toString() in snapshot }
+    }
+
     override suspend fun search(query: String): List<SearchResponse> {
         val token = getBearerToken()
         if (token.isNotBlank()) {
@@ -435,9 +509,7 @@ class MovieBox : MainAPI() {
             }
 
             if (allItems.isNotEmpty()) {
-                return allItems
-                    .distinctBy { it["detailPath"]?.toString() }
-                    .filter { it["detailPath"]?.toString()?.isNotBlank() == true }
+                return filterBlockedInSearch(allItems)
                     .mapNotNull { toSearchResponseFromSubject(it) }
             }
         }
@@ -447,9 +519,11 @@ class MovieBox : MainAPI() {
             toSubjectList(r)
         }
 
-        return pools
+        val matchedPools = pools
             .distinctBy { it["detailPath"]?.toString() }
             .filter { (it["title"]?.toString() ?: "").contains(query, ignoreCase = true) }
+
+        return filterBlockedInSearch(matchedPools)
             .mapNotNull { toSearchResponseFromSubject(it) }
     }
 
@@ -476,6 +550,9 @@ class MovieBox : MainAPI() {
         val detailPath = detailPathFromUrl(url)
         val data = fetchDetailData(detailPath) ?: throw ErrorLoadingException("Missing data")
         val subject = data["subject"] as? RawMap ?: throw ErrorLoadingException("Missing subject")
+        if (isBlockedSubject(subject) || isBlockedSubject(data)) {
+            throw ErrorLoadingException("Konten diblokir (kategori Adult/Erotic)")
+        }
         val resource = data["resource"] as? RawMap
 
         val title = subject["title"]?.toString() ?: throw ErrorLoadingException("Title not found")
