@@ -171,73 +171,86 @@ class MovieBox : MainAPI() {
         return if (cleanTitle.endsWith(suffix)) cleanTitle else "$cleanTitle $suffix"
     }
 
-    private fun parseDurationMinutes(raw: Any?): Int? {
-        when (raw) {
-            null -> return null
-            is Number -> {
-                val value = raw.toLong()
-                if (value <= 0L) return null
-                return if (value >= 360L) (value / 60L).toInt().takeIf { it > 0 } else value.toInt()
+    private enum class DurationUnit { SECONDS, MINUTES, AUTO }
+
+    private fun secondsToMinutes(seconds: Long): Int? {
+        if (seconds <= 0L) return null
+        return ((seconds + 30L) / 60L).toInt().coerceAtLeast(1)
+    }
+
+    private fun isShortFormContent(subject: RawMap?, data: RawMap?): Boolean {
+        val genreText = listOfNotNull(
+            subject?.get("genre")?.toString(),
+            data?.get("genre")?.toString(),
+        ).joinToString(",").lowercase(Locale.ROOT)
+        val tags = genreText.split(",").map { it.trim() }
+        return tags.any {
+            it == "short" ||
+                it == "short film" ||
+                it == "short drama" ||
+                it == "short tv" ||
+                it == "clip" ||
+                it == "micro drama"
+        }
+    }
+
+    private fun parseDurationMinutes(
+        raw: Any?,
+        unit: DurationUnit = DurationUnit.AUTO,
+    ): Int? {
+        fun fromNumber(value: Long): Int? {
+            if (value <= 0L) return null
+            return when (unit) {
+                DurationUnit.SECONDS -> secondsToMinutes(value)
+                DurationUnit.MINUTES -> value.toInt().takeIf { it > 0 }
+                DurationUnit.AUTO -> {
+                    if (value >= 360L) {
+                        secondsToMinutes(value)
+                    } else {
+                        Log.d(
+                            TAG,
+                            "[DURATION] Nilai ambigu=$value dianggap menit (ubah ke DurationUnit.SECONDS jika payload API selalu detik)"
+                        )
+                        value.toInt().takeIf { it > 0 }
+                    }
+                }
             }
         }
+
+        when (raw) {
+            null -> return null
+            is Number -> return fromNumber(raw.toLong())
+        }
+
         val text = raw.toString().trim()
         if (text.isBlank() || text == "0" || text.equals("null", true)) return null
 
         text.toDoubleOrNull()?.toLong()?.let { num ->
-            if (num <= 0L) return null
-            return if (num >= 360L) (num / 60L).toInt().takeIf { it > 0 } else num.toInt()
+            return fromNumber(num)
         }
 
-        Regex("""^(\d{1,2}):(\d{2})(?::(\d{2}))?$""").matchEntire(text)?.let { m ->
+        // Format HH:MM:SS atau MM:SS
+        Regex("""^(\d{1,3}):(\d{2})(?::(\d{2}))?$""").matchEntire(text)?.let { m ->
             val p1 = m.groupValues[1].toIntOrNull() ?: 0
             val p2 = m.groupValues[2].toIntOrNull() ?: 0
             val p3 = m.groupValues[3].toIntOrNull()
-            val total = if (p3 != null) p1 * 60 + p2 + if (p3 >= 30) 1 else 0 else p1
-            return total.takeIf { it > 0 }
-        }
-
-        val hours = Regex("""(\d+)\s*(?:h|hr|hrs|hour|hours|j|jam)\b""", RegexOption.IGNORE_CASE)
-            .find(text)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
-        val minutes = Regex("""(\d+)\s*(?:m|min|mins|minute|minutes|menit)\b""", RegexOption.IGNORE_CASE)
-            .find(text)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
-        return (hours * 60 + minutes).takeIf { it > 0 }
-    }
-
-    /** Reads duration metadata without changing playback URLs or episode identity. */
-    private fun durationMinutesFrom(source: RawMap, data: RawMap? = null): Int? {
-        for (key in listOf("durationSeconds", "runtimeSeconds", "lengthSeconds")) {
-            val seconds = (source[key] as? Number)?.toLong()
-                ?: source[key]?.toString()?.toDoubleOrNull()?.toLong()
-            if (seconds != null && seconds > 0L) {
-                val minutes = ((seconds + 30L) / 60L).toInt()
-                if (minutes > 0) return minutes
+            val totalSeconds = if (p3 != null) {
+                p1 * 3600L + p2 * 60L + p3
+            } else {
+                p1 * 60L + p2
             }
+            return secondsToMinutes(totalSeconds)
         }
-        for (key in listOf("duration", "runtime", "runTime", "length", "durationText")) {
-            parseDurationMinutes(source[key])?.let { return it }
-        }
-        if (data != null) {
-            for (key in listOf("duration", "runtime", "runTime", "length", "durationText")) {
-                parseDurationMinutes(data[key])?.let { return it }
-            }
-        }
-        return null
-    }
 
-    private fun episodeDurationMinutes(season: RawMap, episodeNumber: Int): Int? {
-        for (key in listOf("episodes", "episodeList", "items", "episodeInfoList")) {
-            val entries = season[key] as? List<*> ?: continue
-            val match = entries.firstNotNullOfOrNull { item ->
-                val episode = item as? RawMap ?: return@firstNotNullOfOrNull null
-                val number = listOf("ep", "episode", "episodeNo", "episodeNumber", "sort")
-                    .firstNotNullOfOrNull { field -> toInt(episode[field]) }
-                episode.takeIf { number == episodeNumber }
-            } ?: continue
-            durationMinutesFrom(match)?.let { return it }
-        }
-        val durationMap = season["episodeDurations"] as? RawMap
-        durationMap?.get(episodeNumber.toString())?.let { parseDurationMinutes(it) }?.let { return it }
-        return null
+        val hours = Regex("""(\d+)\s*(?:hours|hour|hrs|hr|jam|h|j)(?![a-z])""", RegexOption.IGNORE_CASE)
+            .find(text)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+        val minutes = Regex("""(\d+)\s*(?:minutes|minute|mins|min|menit|m)(?![a-z])""", RegexOption.IGNORE_CASE)
+            .find(text)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+        val seconds = Regex("""(\d+)\s*(?:seconds|second|secs|sec|detik|s)(?![a-z])""", RegexOption.IGNORE_CASE)
+            .find(text)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+
+        val totalSeconds = hours * 3600L + minutes * 60L + seconds
+        return secondsToMinutes(totalSeconds)
     }
 
     private fun extractActors(data: RawMap, subject: RawMap): List<ActorData> {
@@ -306,50 +319,116 @@ class MovieBox : MainAPI() {
         return selected?.first ?: fallbackSubjectId
     }
 
-    private fun extractTrailerFromJson(subject: RawMap, data: RawMap): String? {
-        val trailerCandidates = listOf(
-            subject["trailer"], data["trailer"],
-            subject["trailerUrl"], data["trailerUrl"],
-            subject["preview"], data["preview"],
-            subject["previewUrl"], data["previewUrl"],
-        ).filterNotNull()
+    private data class TrailerInfo(
+        val url: String,
+        val referer: String,
+        val headers: Map<String, String> = emptyMap(),
+        val isDirect: Boolean = false,
+    )
 
-        fun findValidTrailer(value: Any?, depth: Int = 0): String? {
-            if (depth > 4 || value == null) return null
-            when (value) {
-                is String -> {
-                    val clean = value.trim()
-                    if (MovieboxPlayback.http(clean) && !MovieboxPlayback.notice(clean)) return clean
-                }
-                is RawMap -> {
-                    for (key in listOf("url", "trailerUrl", "previewUrl", "videoUrl")) {
-                        findValidTrailer(value[key], depth + 1)?.let { return it }
-                    }
-                    for (key in listOf("videoAddress", "VideoAddress", "trailer", "preview", "videos")) {
-                        findValidTrailer(value[key], depth + 1)?.let { return it }
-                    }
-                }
-                is List<*> -> value.forEach { item ->
-                    findValidTrailer(item, depth + 1)?.let { return it }
+    private fun buildTrailerHeaders(
+        originReferer: String,
+        cookie: String? = null,
+        signHeaderKey: String? = null,
+        isDirect: Boolean = true,
+    ): Map<String, String> {
+        if (!isDirect) return emptyMap()
+        val origin = originReferer.trimEnd('/')
+        val h = mutableMapOf(
+            "User-Agent" to MovieboxPlayback.WEB_UA,
+            "Accept" to "*/*",
+            "Referer" to originReferer,
+            "Origin" to origin,
+        )
+        cookie
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() && !it.contains('\r') && !it.contains('\n') }
+            ?.let { cleanCookie ->
+                h["Cookie"] = cleanCookie
+                val headerKey = signHeaderKey?.trim().orEmpty()
+                if (
+                    headerKey.matches(Regex("(?i)X-[A-Za-z0-9-]+")) &&
+                    !headerKey.startsWith("X-Forwarded", true)
+                ) {
+                    h[headerKey] = cleanCookie
                 }
             }
-            return null
-        }
-
-        trailerCandidates.forEach { candidate ->
-            findValidTrailer(candidate)?.let { return it }
-        }
-        return null
+        return h
     }
 
-    private suspend fun fetchTrailerUrl(
+    private fun extractTrailerCandidatesFromMap(raw: Any?): List<MovieboxPlayback.TrailerCandidate> {
+        val result = mutableListOf<MovieboxPlayback.TrailerCandidate>()
+        when (raw) {
+            is String -> {
+                val clean = raw.trim()
+                if (MovieboxPlayback.http(clean) && !MovieboxPlayback.notice(clean)) {
+                    result += MovieboxPlayback.TrailerCandidate(clean)
+                }
+            }
+            is List<*> -> {
+                raw.forEach { result += extractTrailerCandidatesFromMap(it) }
+            }
+            is RawMap -> {
+                val parentCookie = raw["signCookie"]?.toString()?.trim()?.takeIf { it.isNotEmpty() && !it.equals("null", true) }
+                    ?: raw["cookie"]?.toString()?.trim()?.takeIf { it.isNotEmpty() && !it.equals("null", true) }
+                val parentSignHeader = raw["signHeaderKey"]?.toString()?.trim()?.takeIf { it.isNotEmpty() && !it.equals("null", true) }
+
+                raw["url"]?.toString()?.trim()?.let { directUrl ->
+                    if (directUrl.isNotBlank() && MovieboxPlayback.http(directUrl) && !MovieboxPlayback.notice(directUrl)) {
+                        result += MovieboxPlayback.TrailerCandidate(directUrl, parentCookie, parentSignHeader)
+                    }
+                }
+                for (videoKey in listOf("videoAddress", "VideoAddress")) {
+                    val video = raw[videoKey] as? RawMap ?: continue
+                    val url = video["url"]?.toString()?.trim() ?: continue
+                    if (url.isBlank() || !MovieboxPlayback.http(url) || MovieboxPlayback.notice(url)) continue
+                    val cookie = video["signCookie"]?.toString()?.trim()?.takeIf { it.isNotEmpty() && !it.equals("null", true) }
+                        ?: video["cookie"]?.toString()?.trim()?.takeIf { it.isNotEmpty() && !it.equals("null", true) }
+                        ?: parentCookie
+                    val signHeader = video["signHeaderKey"]?.toString()?.trim()?.takeIf { it.isNotEmpty() && !it.equals("null", true) }
+                        ?: parentSignHeader
+                    result += MovieboxPlayback.TrailerCandidate(url, cookie, signHeader)
+                }
+            }
+        }
+        return result
+    }
+
+    private fun extractTrailerCandidateFromJson(
+        subject: RawMap,
+        data: RawMap,
+    ): MovieboxPlayback.TrailerCandidate? {
+        val all = listOfNotNull(
+            subject["trailer"],
+            data["trailer"],
+            subject["trailers"],
+            data["trailers"],
+            subject["trailerUrl"],
+            data["trailerUrl"],
+        ).flatMap { extractTrailerCandidatesFromMap(it) }
+
+        return all
+            .groupBy { it.url }
+            .values
+            .map { group -> group.firstOrNull { !it.cookie.isNullOrBlank() } ?: group.first() }
+            .minByOrNull { MovieboxPlayback.trailerUrlPriority(it.url) }
+    }
+
+    private suspend fun fetchTrailerInfo(
         detailPath: String,
         subjectId: String,
         subject: RawMap,
         data: RawMap,
-    ): Pair<String, String>? {
-        extractTrailerFromJson(subject, data)?.let {
-            return it to "${MovieboxPlayback.WEB_PAGE_HOST}/"
+    ): TrailerInfo? {
+        extractTrailerCandidateFromJson(subject, data)?.let { candidate ->
+            val referer = "${MovieboxPlayback.WEB_PAGE_HOST}/"
+            val isDirect = MovieboxPlayback.isDirectMediaUrl(candidate.url)
+            return TrailerInfo(
+                url = candidate.url,
+                referer = referer,
+                headers = buildTrailerHeaders(referer, candidate.cookie, candidate.signHeaderKey, isDirect),
+                isDirect = isDirect,
+            )
         }
         if (subjectId.isBlank() || detailPath.isBlank()) return null
 
@@ -371,8 +450,19 @@ class MovieBox : MainAPI() {
                         ),
                         timeout = 4
                     ).text
-                    playbackContext.trailerUrl(html, subjectId)?.let {
-                        return@withTimeoutOrNull it to originReferer
+                    playbackContext.trailerCandidates(html, subjectId).firstOrNull()?.let { candidate ->
+                        val isDirect = MovieboxPlayback.isDirectMediaUrl(candidate.url)
+                        return@withTimeoutOrNull TrailerInfo(
+                            url = candidate.url,
+                            referer = originReferer,
+                            headers = buildTrailerHeaders(
+                                originReferer = originReferer,
+                                cookie = candidate.cookie,
+                                signHeaderKey = candidate.signHeaderKey,
+                                isDirect = isDirect,
+                            ),
+                            isDirect = isDirect,
+                        )
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -381,6 +471,154 @@ class MovieBox : MainAPI() {
             }
             null
         }
+    }
+
+    private suspend fun LoadResponse.applyTrailer(trailer: TrailerInfo?) {
+        if (trailer == null || trailer.url.isBlank()) return
+        addTrailer(trailer.url, trailer.referer, trailer.isDirect)
+        if (trailer.isDirect && trailer.headers.isNotEmpty()) {
+            attachTrailerHeadersIfSupported(this, trailer.url, trailer.headers)
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun attachTrailerHeadersIfSupported(
+        response: LoadResponse,
+        trailerUrl: String,
+        headers: Map<String, String>,
+    ) {
+        try {
+            val trailers = response.javaClass.methods
+                .firstOrNull { it.name == "getTrailers" && it.parameterCount == 0 }
+                ?.invoke(response) as? MutableList<Any?>
+                ?: return
+            val idx = trailers.indexOfLast { item ->
+                item != null && runCatching {
+                    item.javaClass.methods
+                        .firstOrNull { it.name == "getExtractorUrl" && it.parameterCount == 0 }
+                        ?.invoke(item) as? String
+                }.getOrNull() == trailerUrl
+            }
+            if (idx < 0) return
+            val target = trailers[idx] ?: return
+
+            val setter = target.javaClass.methods
+                .firstOrNull { it.name == "setHeaders" && it.parameterCount == 1 }
+            if (setter != null) {
+                setter.invoke(target, headers)
+                return
+            }
+
+            val field = target.javaClass.declaredFields
+                .firstOrNull { it.name == "headers" }
+            if (field != null) {
+                field.isAccessible = true
+                field.set(target, headers)
+            } else {
+                Log.d(TAG, "[TRAILER] Versi Cloudstream3 ini belum mendukung headers pada TrailerData")
+            }
+        } catch (e: Exception) {
+            Log.d(TAG, "[TRAILER] Gagal menyematkan header trailer: ${e.javaClass.simpleName}")
+        }
+    }
+
+    private data class EpisodeExtra(
+        val name: String? = null,
+        val description: String? = null,
+        val posterUrl: String? = null,
+        val runTime: Int? = null,
+        val preview: MovieboxPlayback.TrailerCandidate? = null,
+    )
+
+    private fun cleanText(raw: Any?): String? =
+        raw?.toString()?.trim()?.takeIf { it.isNotBlank() && !it.equals("null", true) }
+
+    private fun extractPreviewFromMap(map: RawMap): MovieboxPlayback.TrailerCandidate? {
+        val all = listOfNotNull(
+            map["preview"],
+            map["previewUrl"],
+            map["previewVideo"],
+            map["trailer"],
+            map["trailerUrl"],
+            map["clip"],
+            map["clipUrl"],
+        ).flatMap { extractTrailerCandidatesFromMap(it) }
+
+        return all
+            .groupBy { it.url }
+            .values
+            .map { group -> group.firstOrNull { !it.cookie.isNullOrBlank() } ?: group.first() }
+            .minByOrNull { MovieboxPlayback.trailerUrlPriority(it.url) }
+    }
+
+    private fun extractEpisodeExtras(
+        data: RawMap,
+        resource: RawMap?,
+        seasons: List<RawMap>,
+        isShortContent: Boolean,
+    ): Map<Pair<Int, Int>, EpisodeExtra> {
+        val result = mutableMapOf<Pair<Int, Int>, EpisodeExtra>()
+        val durationUnit = if (isShortContent) DurationUnit.SECONDS else DurationUnit.AUTO
+
+        fun ingestList(rawList: Any?, defaultSeason: Int?) {
+            val list = rawList as? List<*> ?: return
+            list.forEach { item ->
+                val epMap = item as? RawMap ?: return@forEach
+                val epNo = toInt(
+                    epMap["ep"] ?: epMap["episode"] ?: epMap["episodeNum"] ?: epMap["epNum"] ?: epMap["number"]
+                ) ?: return@forEach
+                val seNo = toInt(epMap["se"] ?: epMap["season"] ?: epMap["seasonNum"])
+                    ?: defaultSeason
+                    ?: 1
+
+                val poster = listOf("posterUrl", "thumbnail", "thumb", "cover", "image", "stillPath")
+                    .firstNotNullOfOrNull { key ->
+                        val rawImg = epMap[key]
+                        val imgUrl = when (rawImg) {
+                            is RawMap -> rawImg["url"]?.toString()
+                            else -> rawImg?.toString()
+                        }?.trim()
+                        imgUrl?.takeIf { MovieboxPlayback.http(it) }
+                    }
+                val runTime = parseDurationMinutes(epMap["durationSeconds"], DurationUnit.SECONDS)
+                    ?: parseDurationMinutes(epMap["duration_seconds"], DurationUnit.SECONDS)
+                    ?: parseDurationMinutes(epMap["duration"], durationUnit)
+                    ?: parseDurationMinutes(epMap["runtime"], durationUnit)
+
+                val candidate = EpisodeExtra(
+                    name = cleanText(epMap["name"] ?: epMap["title"]),
+                    description = cleanText(
+                        epMap["description"] ?: epMap["overview"] ?: epMap["synopsis"] ?: epMap["plot"]
+                    ),
+                    posterUrl = poster,
+                    runTime = runTime,
+                    preview = extractPreviewFromMap(epMap),
+                )
+
+                val key = seNo to epNo
+                val existing = result[key]
+                result[key] = if (existing == null) {
+                    candidate
+                } else {
+                    EpisodeExtra(
+                        name = existing.name ?: candidate.name,
+                        description = existing.description ?: candidate.description,
+                        posterUrl = existing.posterUrl ?: candidate.posterUrl,
+                        runTime = existing.runTime ?: candidate.runTime,
+                        preview = existing.preview ?: candidate.preview,
+                    )
+                }
+            }
+        }
+
+        seasons.forEach { s ->
+            val seNo = toInt(s["se"])
+            ingestList(s["episodes"] ?: s["items"] ?: s["episodeList"], seNo)
+        }
+        ingestList(resource?.get("episodes"), null)
+        ingestList(data["episodes"], null)
+
+        return result
     }
 
     private fun toInt(v: Any?): Int? = when (v) {
@@ -531,15 +769,16 @@ class MovieBox : MainAPI() {
         val tags = rawGenre?.split(",")?.map { it.trim() }?.filter { it.isNotBlank() }.orEmpty()
         val year = extractYear(subject["releaseDate"] ?: subject["year"])
         val displayTitle = formatTitleWithYear(title, year)
-        val durationMinutes = durationMinutesFrom(subject, data)
+        val isShortContent = isShortFormContent(subject, data)
+        val defaultDurationUnit = if (isShortContent) DurationUnit.SECONDS else DurationUnit.AUTO
+        val durationMinutes = parseDurationMinutes(subject["durationSeconds"], DurationUnit.SECONDS)
+            ?: parseDurationMinutes(subject["duration_seconds"], DurationUnit.SECONDS)
+            ?: parseDurationMinutes(subject["runtimeSeconds"], DurationUnit.SECONDS)
+            ?: parseDurationMinutes(subject["duration"], defaultDurationUnit)
+            ?: parseDurationMinutes(subject["runtime"], defaultDurationUnit)
+            ?: parseDurationMinutes(data["duration"], defaultDurationUnit)
         val actors = extractActors(data, subject)
-        val trailerInfo = fetchTrailerUrl(detailPath, subjectId, subject, data)
-        val trailerUrl = trailerInfo?.first
-        val trailerReferer = trailerInfo?.second ?: "${MovieboxPlayback.WEB_PAGE_HOST}/"
-        val isDirectTrailer = trailerUrl?.let {
-            val clean = it.substringBefore("?").lowercase(Locale.ROOT)
-            clean.endsWith(".mp4") || clean.endsWith(".m3u8") || clean.endsWith(".mpd")
-        } ?: false
+        val trailerInfo = fetchTrailerInfo(detailPath, subjectId, subject, data)
         val dubs = (subject["dubs"] as? List<*>)?.mapNotNull { it as? RawMap }.orEmpty()
 
         val seasons = (resource?.get("seasons") as? List<*>)
@@ -562,7 +801,10 @@ class MovieBox : MainAPI() {
 
         if (isSeriesLike) {
             val episodes = mutableListOf<Episode>()
+            val previewEpisodes = mutableListOf<Episode>()
+            var previewIndex = 1
             val dubSubjectId = resolvePrimaryDubSubjectId(dubs, subjectId)
+            val epExtras = extractEpisodeExtras(data, resource, seasons, isShortContent)
 
             seasons.forEach { s ->
                 val seasonNo = toInt(s["se"]) ?: return@forEach
@@ -575,24 +817,54 @@ class MovieBox : MainAPI() {
                 }
 
                 eps.forEach { ep ->
-                    val episodeDuration = episodeDurationMinutes(s, ep)
+                    val extra = epExtras[seasonNo to ep]
                     episodes.add(newEpisode("$mainUrl/moviesDetail/$detailPath?sid=$dubSubjectId&se=$seasonNo&ep=$ep") {
                         this.season = seasonNo
                         this.episode = ep
-                        this.name = "Episode $ep" + episodeDuration?.let { " • ${it} min" }.orEmpty()
+                        this.name = extra?.name ?: "Episode $ep"
+                        this.description = extra?.description
+                        this.posterUrl = extra?.posterUrl
+                        this.runTime = extra?.runTime
                     })
+                    if (extra?.preview != null) {
+                        previewEpisodes.add(
+                            newEpisode("$mainUrl/moviesDetail/$detailPath?sid=$dubSubjectId&se=$seasonNo&ep=$ep&mode=preview") {
+                                this.season = 0
+                                this.episode = previewIndex++
+                                this.name = "Preview S${seasonNo}E${ep}" + (extra.name?.let { " - $it" } ?: "")
+                                this.description = extra.description
+                                this.posterUrl = extra.posterUrl
+                            }
+                        )
+                    }
                 }
             }
 
             if (episodes.isEmpty()) {
                 val firstSe = toInt(seasons.firstOrNull()?.get("se"))?.takeIf { it > 0 } ?: 1
+                val extra = epExtras[firstSe to 1]
                 episodes.add(newEpisode("$mainUrl/moviesDetail/$detailPath?sid=$dubSubjectId&se=$firstSe&ep=1") {
                     this.season = firstSe
                     this.episode = 1
-                    this.name = "Episode 1"
+                    this.name = extra?.name ?: "Episode 1"
+                    this.description = extra?.description
+                    this.posterUrl = extra?.posterUrl
+                    this.runTime = extra?.runTime
                 })
+                if (extra?.preview != null) {
+                    previewEpisodes.add(
+                        newEpisode("$mainUrl/moviesDetail/$detailPath?sid=$dubSubjectId&se=$firstSe&ep=1&mode=preview") {
+                            this.season = 0
+                            this.episode = previewIndex++
+                            this.name = "Preview S${firstSe}E1" + (extra.name?.let { " - $it" } ?: "")
+                            this.description = extra.description
+                            this.posterUrl = extra.posterUrl
+                        }
+                    )
+                }
             }
 
+            val allEpisodes = episodes + previewEpisodes
             val resolvedSeriesType = if (tvType == TvType.Anime) TvType.Anime else TvType.TvSeries
 
             if (resolvedSeriesType == TvType.Anime) {
@@ -604,14 +876,12 @@ class MovieBox : MainAPI() {
                     this.duration = durationMinutes
                     this.score = Score.from10(imdbRating)
                     this.actors = actors.ifEmpty { null }
-                    addEpisodes(DubStatus.Subbed, episodes)
-                    if (!trailerUrl.isNullOrBlank()) {
-                        addTrailer(trailerUrl, trailerReferer, isDirectTrailer)
-                    }
+                    addEpisodes(DubStatus.Subbed, allEpisodes)
+                    applyTrailer(trailerInfo)
                 }
             }
 
-            return newTvSeriesLoadResponse(displayTitle, url, TvType.TvSeries, episodes) {
+            return newTvSeriesLoadResponse(displayTitle, url, TvType.TvSeries, allEpisodes) {
                 this.posterUrl = poster
                 this.plot = plot
                 this.tags = tags
@@ -619,9 +889,7 @@ class MovieBox : MainAPI() {
                 this.duration = durationMinutes
                 this.score = Score.from10(imdbRating)
                 this.actors = actors.ifEmpty { null }
-                if (!trailerUrl.isNullOrBlank()) {
-                    addTrailer(trailerUrl, trailerReferer, isDirectTrailer)
-                }
+                applyTrailer(trailerInfo)
             }
         }
 
@@ -642,9 +910,7 @@ class MovieBox : MainAPI() {
             this.duration = durationMinutes
             this.score = Score.from10(imdbRating)
             this.actors = actors.ifEmpty { null }
-            if (!trailerUrl.isNullOrBlank()) {
-                addTrailer(trailerUrl, trailerReferer, isDirectTrailer)
-            }
+            applyTrailer(trailerInfo)
         }
     }
 
@@ -917,6 +1183,47 @@ class MovieBox : MainAPI() {
         val epValue = Regex("[?&](?:ep|detailEp)=(\\d+)").find(data)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
         val detailData = fetchDetailData(detailPath)
         val detailSubject = detailData?.get("subject") as? RawMap
+        val isPreviewMode = Regex("[?&]mode=preview(?:&|$)").containsMatchIn(data)
+        if (isPreviewMode) {
+            val previewData = detailData ?: return false
+            val previewResource = previewData["resource"] as? RawMap
+            val previewSeasons = (previewResource?.get("seasons") as? List<*>)
+                ?.mapNotNull { it as? RawMap }
+                .orEmpty()
+            val previewExtras = extractEpisodeExtras(
+                data = previewData,
+                resource = previewResource,
+                seasons = previewSeasons,
+                isShortContent = isShortFormContent(detailSubject, previewData),
+            )
+            val preview = previewExtras[seValue to epValue]?.preview ?: run {
+                Log.d(TAG, "[PREVIEW] Tidak ada URL preview untuk S${seValue}E${epValue}")
+                return false
+            }
+            val referer = "${MovieboxPlayback.WEB_PAGE_HOST}/"
+            if (MovieboxPlayback.isDirectMediaUrl(preview.url)) {
+                val headers = buildTrailerHeaders(
+                    originReferer = referer,
+                    cookie = preview.cookie,
+                    signHeaderKey = preview.signHeaderKey,
+                    isDirect = true,
+                )
+                val cleanUrl = preview.url.substringBefore("?").substringBefore("#").lowercase(Locale.ROOT)
+                val type = when {
+                    cleanUrl.endsWith(".mpd") -> ExtractorLinkType.DASH
+                    cleanUrl.endsWith(".m3u8") -> ExtractorLinkType.M3U8
+                    else -> ExtractorLinkType.VIDEO
+                }
+                callback(
+                    newExtractorLink(name, "MovieBox • Preview S${seValue}E${epValue}", preview.url, type) {
+                        this.headers = headers
+                        this.referer = referer
+                    }
+                )
+                return true
+            }
+            return loadExtractor(preview.url, referer, subtitleCallback, callback)
+        }
         val rawType = toInt(detailSubject?.get("subjectType")) ?: 1
         val selected = EpData(
             subjectId = subjectId,
@@ -1460,6 +1767,27 @@ internal object MovieboxPlayback {
         INDONESIAN("Indonesia"),
         ENGLISH("Inggris"),
         UNSUPPORTED(""),
+    }
+
+    data class TrailerCandidate(
+        val url: String,
+        val cookie: String? = null,
+        val signHeaderKey: String? = null,
+    )
+
+    fun isDirectMediaUrl(url: String): Boolean {
+        val clean = url.substringBefore("?").substringBefore("#").lowercase(Locale.ROOT)
+        return clean.endsWith(".mp4") || clean.endsWith(".m3u8") || clean.endsWith(".mpd")
+    }
+
+    fun trailerUrlPriority(url: String): Int {
+        val clean = url.substringBefore("?").substringBefore("#").lowercase(Locale.ROOT)
+        return when {
+            clean.endsWith(".mp4") -> 0
+            clean.endsWith(".m3u8") -> 1
+            clean.endsWith(".mpd") -> 2
+            else -> 3
+        }
     }
 
     data class Stream(
@@ -2176,10 +2504,10 @@ internal class MovieboxPlaybackContext(
     private val allowedHosts =
         MovieboxPlayback.webDomains.mapNotNull { URI(it).host }.toSet() + "moviebox.ph"
 
-    /** Read only the selected subject's trailer from the website's inert Nuxt JSON table. */
-    fun trailerUrl(html: String, subject: String): String? =
+    /** Read the selected subject's trailers from the website's inert Nuxt JSON table. */
+    fun trailerCandidates(html: String, subject: String): List<MovieboxPlayback.TrailerCandidate> =
         try {
-            if (html.length > 2_000_000 || !subject.matches(Regex("[0-9]{1,24}"))) null
+            if (html.length > 2_000_000 || !subject.matches(Regex("[0-9]{1,24}"))) emptyList()
             else {
                 val node =
                     Jsoup.parse(html).selectFirst("script#__NUXT_DATA__[type=application/json]")
@@ -2191,28 +2519,57 @@ internal class MovieboxPlaybackContext(
                         return null
                     return table.opt(i.toInt())
                 }
-                (0 until minOf(table.length(), 30_000))
-                    .flatMap { i ->
-                        val row = table.optJSONObject(i)
-                        if (row == null || field(row, "subjectId")?.toString() != subject)
-                            emptyList()
-                        else {
-                            val trailer = field(row, "trailer") as? JSONObject
-                            listOf("videoAddress", "VideoAddress").mapNotNull { key ->
-                                val video = trailer?.let { field(it, key) } as? JSONObject
-                                val url = video?.let { field(it, "url") } as? String
-                                url?.trim()?.takeIf {
-                                    MovieboxPlayback.http(it) && !MovieboxPlayback.notice(it)
+                fun strField(row: JSONObject, key: String): String? =
+                    (field(row, key) as? String)?.trim()?.takeIf { it.isNotEmpty() }
+
+                val found = mutableListOf<MovieboxPlayback.TrailerCandidate>()
+                for (i in 0 until minOf(table.length(), 30_000)) {
+                    val row = table.optJSONObject(i) ?: continue
+                    if (field(row, "subjectId")?.toString() != subject) continue
+                    val trailerRaw = field(row, "trailer") ?: continue
+                    when (trailerRaw) {
+                        is String -> {
+                            val clean = trailerRaw.trim()
+                            if (MovieboxPlayback.http(clean) && !MovieboxPlayback.notice(clean)) {
+                                found += MovieboxPlayback.TrailerCandidate(clean)
+                            }
+                        }
+                        is JSONObject -> {
+                            val trailerCookie = strField(trailerRaw, "signCookie")
+                                ?: strField(trailerRaw, "cookie")
+                            val trailerSignHeader = strField(trailerRaw, "signHeaderKey")
+
+                            strField(trailerRaw, "url")?.let { clean ->
+                                if (MovieboxPlayback.http(clean) && !MovieboxPlayback.notice(clean)) {
+                                    found += MovieboxPlayback.TrailerCandidate(clean, trailerCookie, trailerSignHeader)
                                 }
+                            }
+                            for (key in listOf("videoAddress", "VideoAddress")) {
+                                val video = field(trailerRaw, key) as? JSONObject ?: continue
+                                val clean = strField(video, "url") ?: continue
+                                if (!MovieboxPlayback.http(clean) || MovieboxPlayback.notice(clean)) continue
+                                val cookie = strField(video, "signCookie")
+                                    ?: strField(video, "cookie")
+                                    ?: trailerCookie
+                                val signHeader = strField(video, "signHeaderKey")
+                                    ?: trailerSignHeader
+                                found += MovieboxPlayback.TrailerCandidate(clean, cookie, signHeader)
                             }
                         }
                     }
-                    .distinct()
-                    .singleOrNull()
+                }
+                found
+                    .groupBy { it.url }
+                    .values
+                    .map { group -> group.firstOrNull { !it.cookie.isNullOrBlank() } ?: group.first() }
+                    .sortedBy { MovieboxPlayback.trailerUrlPriority(it.url) }
             }
         } catch (_: Exception) {
-            null
+            emptyList()
         }
+
+    fun trailerUrl(html: String, subject: String): String? =
+        trailerCandidates(html, subject).firstOrNull()?.url
 
     fun path(value: String?, subject: String): String? {
         if (value.isNullOrBlank()) return null
