@@ -48,7 +48,7 @@ class Midnight : MainAPI() {
     override val hasMainPage = true
     override var lang = "id"
     override val hasDownloadSupport = true
-    override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries, TvType.Anime)
+    override val supportedTypes = setOf(TvType.NSFW)
 
     private var bearerToken: String? = null
 
@@ -359,17 +359,17 @@ class Midnight : MainAPI() {
         val displayTitle = formatTitleWithYear(title, year)
 
         return when (tvType) {
-            TvType.TvSeries -> newTvSeriesSearchResponse(displayTitle, "$mainUrl/moviesDetail/$path", TvType.TvSeries) {
+            TvType.TvSeries -> newTvSeriesSearchResponse(displayTitle, "$mainUrl/moviesDetail/$path", TvType.NSFW) {
                 this.posterUrl = cover
                 this.year = year
                 this.score = Score.from10(imdbRating)
             }
-            TvType.Anime -> newAnimeSearchResponse(displayTitle, "$mainUrl/moviesDetail/$path", TvType.Anime) {
+            TvType.Anime -> newAnimeSearchResponse(displayTitle, "$mainUrl/moviesDetail/$path", TvType.NSFW) {
                 this.posterUrl = cover
                 this.year = year
                 this.score = Score.from10(imdbRating)
             }
-            else -> newMovieSearchResponse(displayTitle, "$mainUrl/moviesDetail/$path", TvType.Movie) {
+            else -> newMovieSearchResponse(displayTitle, "$mainUrl/moviesDetail/$path", TvType.NSFW) {
                 this.posterUrl = cover
                 this.year = year
                 this.score = Score.from10(imdbRating)
@@ -547,7 +547,7 @@ class Midnight : MainAPI() {
             val resolvedSeriesType = if (tvType == TvType.Anime) TvType.Anime else TvType.TvSeries
 
             if (resolvedSeriesType == TvType.Anime) {
-                return newAnimeLoadResponse(displayTitle, url, TvType.Anime) {
+                return newAnimeLoadResponse(displayTitle, url, TvType.NSFW) {
                     this.posterUrl = poster
                     this.plot = plot
                     this.tags = tags
@@ -562,7 +562,7 @@ class Midnight : MainAPI() {
                 }
             }
 
-            return newTvSeriesLoadResponse(displayTitle, url, TvType.TvSeries, episodes) {
+            return newTvSeriesLoadResponse(displayTitle, url, TvType.NSFW, episodes) {
                 this.posterUrl = poster
                 this.plot = plot
                 this.tags = tags
@@ -583,7 +583,7 @@ class Midnight : MainAPI() {
         return newMovieLoadResponse(
             displayTitle,
             url,
-            TvType.Movie,
+            TvType.NSFW,
             "$mainUrl/movies/$detailPath?id=$subjectId&type=/movie/detail&detailSe=$defaultSe&detailEp=$defaultEp&lang=en"
         ) {
             this.posterUrl = poster
