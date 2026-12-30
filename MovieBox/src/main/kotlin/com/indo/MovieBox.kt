@@ -85,7 +85,7 @@ class MovieBox : MainAPI() {
     private val baseHeaders = mapOf(
         "Accept" to "application/json",
         "User-Agent" to USER_AGENT,
-        "X-Client-Info" to "{\"timezone\":\"Asia/Jakarta\"}"
+        "X-Client-Info" to "{"timezone":"Asia/Jakarta"}"
     )
 
     private fun clientTimeToken(): String {
@@ -996,7 +996,7 @@ class MovieBox : MainAPI() {
                 val headers = mapOf(
                     "Accept" to "application/json",
                     "User-Agent" to USER_AGENT,
-                    "X-Client-Info" to "{\"timezone\":\"Asia/Jakarta\"}",
+                    "X-Client-Info" to "{"timezone":"Asia/Jakarta"}",
                     "X-Vip-Restrict" to "0",
                     "Referer" to spaReferer
                 )
