@@ -75,7 +75,7 @@ class Midnight : MainAPI() {
     private val baseHeaders = mapOf(
         "Accept" to "application/json",
         "User-Agent" to USER_AGENT,
-        "X-Client-Info" to "{"timezone":"Asia/Jakarta"}"
+        "X-Client-Info" to "{\"timezone\":\"Asia/Jakarta\"}"
     )
 
     private fun clientTimeToken(): String {
@@ -863,18 +863,18 @@ class Midnight : MainAPI() {
     ): Boolean {
         val detailPath = detailPathFromUrl(data)
         val sid = Regex("[?&](sid|id)=([^&]+)").find(data)?.groupValues?.getOrNull(2)
-        var se = Regex("[?&](?:se|detailSe)=(\d+)").find(data)?.groupValues?.getOrNull(1) ?: "0"
-        var ep = Regex("[?&](?:ep|detailEp)=(\d+)").find(data)?.groupValues?.getOrNull(1) ?: "0"
+        var se = Regex("[?&](?:se|detailSe)=(\\d+)").find(data)?.groupValues?.getOrNull(1) ?: "0"
+        var ep = Regex("[?&](?:ep|detailEp)=(\\d+)").find(data)?.groupValues?.getOrNull(1) ?: "0"
 
         val detData = fetchDetailData(detailPath)
-        val detSubject = detData?.get("subject") as? RawMap
-        val detResource = detData?.get("resource") as? RawMap
+        val detSubject = detData?.get("subject") as? Map<*, *>
+        val detResource = detData?.get("resource") as? Map<*, *>
 
         val subjectId = if (!sid.isNullOrBlank()) sid else detSubject?.get("subjectId")?.toString().orEmpty()
         if (subjectId.isBlank()) return false
 
         if (se == "0" && ep == "0") {
-            val rSeasons = (detResource?.get("seasons") as? List<*>)?.mapNotNull { it as? RawMap }.orEmpty()
+            val rSeasons = (detResource?.get("seasons") as? List<*>)?.mapNotNull { it as? Map<*, *> }.orEmpty()
             val firstS = rSeasons.firstOrNull()
             if (firstS != null && (toInt(firstS["se"]) ?: 0) >= 1) {
                 se = (toInt(firstS["se"]) ?: 1).toString()
@@ -883,7 +883,7 @@ class Midnight : MainAPI() {
         }
 
         val dubs = (detSubject?.get("dubs") as? List<*>)
-            ?.mapNotNull { it as? RawMap }
+            ?.mapNotNull { it as? Map<*, *> }
             .orEmpty()
 
         val allDubs = dubs.ifEmpty {
@@ -909,7 +909,7 @@ class Midnight : MainAPI() {
                 val headers = mapOf(
                     "Accept" to "application/json",
                     "User-Agent" to USER_AGENT,
-                    "X-Client-Info" to "{"timezone":"Asia/Jakarta"}",
+                    "X-Client-Info" to "{\"timezone\":\"Asia/Jakarta\"}",
                     "X-Vip-Restrict" to "0",
                     "Referer" to spaReferer
                 )
@@ -924,13 +924,13 @@ class Midnight : MainAPI() {
                 }
 
                 val playRoot = tryParseJson<JsonMap>(playRaw) ?: continue
-                val playData = playRoot["data"] as? RawMap ?: continue
+                val playData = playRoot["data"] as? Map<*, *> ?: continue
                 val hasResource = playData["hasResource"] as? Boolean ?: false
                 if (!hasResource) continue
 
-                val streams = (playData["streams"] as? List<*>)?.mapNotNull { it as? RawMap }.orEmpty()
-                val hls = (playData["hls"] as? List<*>)?.mapNotNull { it as? RawMap }.orEmpty()
-                val dash = (playData["dash"] as? List<*>)?.mapNotNull { it as? RawMap }.orEmpty()
+                val streams = (playData["streams"] as? List<*>)?.mapNotNull { it as? Map<*, *> }.orEmpty()
+                val hls = (playData["hls"] as? List<*>)?.mapNotNull { it as? Map<*, *> }.orEmpty()
+                val dash = (playData["dash"] as? List<*>)?.mapNotNull { it as? Map<*, *> }.orEmpty()
                 val all = streams + hls + dash
                 if (all.isEmpty()) continue
 
@@ -965,10 +965,10 @@ class Midnight : MainAPI() {
                             headers = headers
                         ).text
                         val capRoot = tryParseJson<JsonMap>(capRaw)
-                        val capData = capRoot?.get("data") as? RawMap
+                        val capData = capRoot?.get("data") as? Map<*, *>
                         val captions = capData?.get("captions") as? List<*>
                         captions?.forEach { cap ->
-                            val capMap = cap as? RawMap ?: return@forEach
+                            val capMap = cap as? Map<*, *> ?: return@forEach
                             val capUrl = capMap["url"]?.toString()?.takeIf { it.isNotBlank() } ?: return@forEach
                             val capLang = capMap["lanName"]?.toString() ?: capMap["lan"]?.toString() ?: "Unknown"
                             if (seenSubs.add(capUrl)) {
