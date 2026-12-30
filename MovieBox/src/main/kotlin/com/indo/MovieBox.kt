@@ -85,7 +85,7 @@ class MovieBox : MainAPI() {
     private val baseHeaders = mapOf(
         "Accept" to "application/json",
         "User-Agent" to USER_AGENT,
-        "X-Client-Info" to "{"timezone":"Asia/Jakarta"}"
+        "X-Client-Info" to "{\"timezone\":\"Asia/Jakarta\"}"
     )
 
     private fun clientTimeToken(): String {
@@ -950,18 +950,18 @@ class MovieBox : MainAPI() {
     ): Boolean {
         val detailPath = detailPathFromUrl(data)
         val sid = Regex("[?&](sid|id)=([^&]+)").find(data)?.groupValues?.getOrNull(2)
-        var se = Regex("[?&](?:se|detailSe)=(\d+)").find(data)?.groupValues?.getOrNull(1) ?: "0"
-        var ep = Regex("[?&](?:ep|detailEp)=(\d+)").find(data)?.groupValues?.getOrNull(1) ?: "0"
+        var se = Regex("[?&](?:se|detailSe)=(\\d+)").find(data)?.groupValues?.getOrNull(1) ?: "0"
+        var ep = Regex("[?&](?:ep|detailEp)=(\\d+)").find(data)?.groupValues?.getOrNull(1) ?: "0"
 
         val detData = fetchDetailData(detailPath)
-        val detSubject = detData?.get("subject") as? RawMap
-        val detResource = detData?.get("resource") as? RawMap
+        val detSubject = detData?.get("subject") as? Map<*, *>
+        val detResource = detData?.get("resource") as? Map<*, *>
 
         val subjectId = if (!sid.isNullOrBlank()) sid else detSubject?.get("subjectId")?.toString().orEmpty()
         if (subjectId.isBlank()) return false
 
         if (se == "0" && ep == "0") {
-            val rSeasons = (detResource?.get("seasons") as? List<*>)?.mapNotNull { it as? RawMap }.orEmpty()
+            val rSeasons = (detResource?.get("seasons") as? List<*>)?.mapNotNull { it as? Map<*, *> }.orEmpty()
             val firstS = rSeasons.firstOrNull()
             if (firstS != null && (toInt(firstS["se"]) ?: 0) >= 1) {
                 se = (toInt(firstS["se"]) ?: 1).toString()
@@ -970,7 +970,7 @@ class MovieBox : MainAPI() {
         }
 
         val dubs = (detSubject?.get("dubs") as? List<*>)
-            ?.mapNotNull { it as? RawMap }
+            ?.mapNotNull { it as? Map<*, *> }
             .orEmpty()
 
         val allDubs = dubs.ifEmpty {
@@ -996,7 +996,7 @@ class MovieBox : MainAPI() {
                 val headers = mapOf(
                     "Accept" to "application/json",
                     "User-Agent" to USER_AGENT,
-                    "X-Client-Info" to "{"timezone":"Asia/Jakarta"}",
+                    "X-Client-Info" to "{\"timezone\":\"Asia/Jakarta\"}",
                     "X-Vip-Restrict" to "0",
                     "Referer" to spaReferer
                 )
@@ -1011,13 +1011,13 @@ class MovieBox : MainAPI() {
                 }
 
                 val playRoot = tryParseJson<JsonMap>(playRaw) ?: continue
-                val playData = playRoot["data"] as? RawMap ?: continue
+                val playData = playRoot["data"] as? Map<*, *> ?: continue
                 val hasResource = playData["hasResource"] as? Boolean ?: false
                 if (!hasResource) continue
 
-                val streams = (playData["streams"] as? List<*>)?.mapNotNull { it as? RawMap }.orEmpty()
-                val hls = (playData["hls"] as? List<*>)?.mapNotNull { it as? RawMap }.orEmpty()
-                val dash = (playData["dash"] as? List<*>)?.mapNotNull { it as? RawMap }.orEmpty()
+                val streams = (playData["streams"] as? List<*>)?.mapNotNull { it as? Map<*, *> }.orEmpty()
+                val hls = (playData["hls"] as? List<*>)?.mapNotNull { it as? Map<*, *> }.orEmpty()
+                val dash = (playData["dash"] as? List<*>)?.mapNotNull { it as? Map<*, *> }.orEmpty()
                 val all = streams + hls + dash
                 if (all.isEmpty()) continue
 
@@ -1052,10 +1052,10 @@ class MovieBox : MainAPI() {
                             headers = headers
                         ).text
                         val capRoot = tryParseJson<JsonMap>(capRaw)
-                        val capData = capRoot?.get("data") as? RawMap
+                        val capData = capRoot?.get("data") as? Map<*, *>
                         val captions = capData?.get("captions") as? List<*>
                         captions?.forEach { cap ->
-                            val capMap = cap as? RawMap ?: return@forEach
+                            val capMap = cap as? Map<*, *> ?: return@forEach
                             val capUrl = capMap["url"]?.toString()?.takeIf { it.isNotBlank() } ?: return@forEach
                             val capLang = capMap["lanName"]?.toString() ?: capMap["lan"]?.toString() ?: "Unknown"
                             if (seenSubs.add(capUrl)) {
@@ -1070,419 +1070,6 @@ class MovieBox : MainAPI() {
         }
 
         return found
-    }
-        isCasting: Boolean,
-        subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit,
-    ): Boolean {
-        val detailPath = detailPathFromUrl(data)
-        val subjectId = Regex("[?&](?:sid|id)=([^&]+)").find(data)?.groupValues?.getOrNull(1)
-            ?: return false
-        val seValue = Regex("[?&](?:se|detailSe)=(\\d+)").find(data)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
-        val epValue = Regex("[?&](?:ep|detailEp)=(\\d+)").find(data)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
-        val detailData = fetchDetailData(detailPath)
-        val detailSubject = detailData?.get("subject") as? RawMap
-        val rawType = toInt(detailSubject?.get("subjectType")) ?: 1
-        val selected = EpData(
-            subjectId = subjectId,
-            se = seValue,
-            ep = epValue,
-            subjectType = rawType,
-            title = detailSubject?.get("title")?.toString(),
-            detailPath = detailPath
-        )
-        if (!selected.subjectId.matches(Regex("[0-9]+")) || selected.se < 0 || selected.ep < 0) return false
-        // Keep the exact selected season and episode; do not substitute a different episode.
-        val se = if (selected.subjectType == 1) 0 else selected.se
-        val ep = if (selected.subjectType == 1) 0 else selected.ep
-        val api = playbackApiBase.trimEnd('/')
-        // Mobile API remains metadata/caption authentication only; media is exclusively H5.
-        var modernBearer = fetchModernPlaybackBearer()
-        var normalBearer: String? = null
-        var legacyBootstrapAttempted = false
-        val choices = linkedMapOf<String, PlaybackChoice>()
-        val captionIds = linkedMapOf<Pair<String, String>, String>()
-        val captionFormats = mutableMapOf<Pair<String, String>, String>()
-        val detailPaths = mutableMapOf<String, String>()
-        val subtitleUrls = linkedSetOf<String>()
-        val validatedUrls = mutableMapOf<String, MovieboxPlayback.Format>()
-        val failedUrls = mutableSetOf<String>()
-
-        suspend fun legacyBearer(): String? {
-            if (!legacyBootstrapAttempted) {
-                legacyBootstrapAttempted = true
-                normalBearer =
-                    try {
-                        withTimeoutOrNull(8000) { getBearerToken() }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        null
-                    }
-            }
-            return normalBearer
-        }
-        fun h5SessionHeaders(host: String, referer: String): Headers =
-            MovieboxPlayback.h5Headers(
-                referer,
-                // API bearer is never forwarded to third-party web aliases or media.
-                if (host == MovieboxPlayback.webDomains.first() && modernBearer != null)
-                    "Bearer $modernBearer"
-                else null,
-            )
-        suspend fun metadata(subject: String): JSONObject? {
-            val url = "$api/wefeed-mobile-bff/subject-api/get?subjectId=$subject"
-            var response = playbackRequest(url, modernPlaybackHeaders(url, modernBearer))
-            if (response?.first in listOf(401, 441)) {
-                modernBearer = fetchModernPlaybackBearer()
-                response = playbackRequest(url, modernPlaybackHeaders(url, modernBearer))
-            }
-            MovieboxPlayback.metadata(response?.takeIf { it.first == 200 }?.second, subject)?.let {
-                return it
-            }
-            // Preserve the established catalog session as a metadata fallback. Do not request
-            // play-info.
-            val bearer = legacyBearer()
-            if (bearer != null) {
-                val ts = System.currentTimeMillis().toString()
-                val path = URI(url).let { it.rawPath + "?" + it.rawQuery }
-                response =
-                    playbackRequest(url, headersFor(ts, generateSignature("GET", path, ts), bearer))
-                MovieboxPlayback.metadata(response?.takeIf { it.first == 200 }?.second, subject)
-                    ?.let {
-                        return it
-                    }
-            }
-            // Public H5 detail uses the same exact subject identity; never search/fuzzy-match
-            // another title. The H5 endpoint requires the browser fetch-patch headers.
-            val host = MovieboxPlayback.webDomains.first()
-            val webUrl = "$host/wefeed-h5api-bff/detail?subjectId=$subject"
-            val web =
-                MovieboxPlayback.h5Get(
-                    webUrl,
-                    h5SessionHeaders(host, "${MovieboxPlayback.WEB_PAGE_HOST}/"),
-                )
-            Log.d(TAG, "[PLAYBACK-H5] detail subject=$subject HTTP=${web?.first}")
-            return MovieboxPlayback.metadata(web?.takeIf { it.first == 200 }?.second, subject)
-        }
-
-        suspend fun collectStreams(
-            raw: String,
-            subject: String,
-            origin: String,
-            referer: String,
-            audio: String,
-            originalLanguage: String,
-        ): Int {
-            val parsed =
-                try {
-                    MovieboxPlayback.parse(raw, "H5", subject, se, ep, audio, originalLanguage)
-                } catch (_: Exception) {
-                    emptyList()
-                }
-            // Policy resources are media candidates, not authorization to strip signed query
-            // parameters.
-            val candidates =
-                parsed
-                    .filter { it.category != MovieboxPlayback.AudioCategory.UNSUPPORTED }
-                    .flatMap { stream ->
-                        val policy = extractPlaybackPolicyResource(stream.cookie)
-                        if (
-                            policy != null && MovieboxPlayback.http(policy) && policy != stream.url
-                        ) {
-                            listOf(
-                                stream.copy(url = policy, format = "DASH"),
-                                stream.copy(
-                                    cookie =
-                                        if (
-                                            MovieboxPlayback.scopeHeaders(
-                                                    mapOf("Cookie" to "scope-check"),
-                                                    policy,
-                                                    stream.url,
-                                                )["Cookie"] != null
-                                        )
-                                            stream.cookie
-                                        else null
-                                ),
-                            )
-                        } else listOf(stream)
-                    }
-                    .filterNot { MovieboxPlayback.notice(it.url) }
-                    .distinctBy { MovieboxPlayback.requestKey(it) }
-                    .sortedWith(
-                        compareBy<MovieboxPlayback.Stream> { it.codec.contains("hevc", true) }
-                            .thenBy { it.format.equals("DASH", true) }
-                            .thenByDescending { it.quality ?: 0 }
-                    )
-            val semaphore = Semaphore(3)
-            val checked = coroutineScope {
-                candidates
-                    .map { stream ->
-                        async {
-                            semaphore.withPermit {
-                                val headers =
-                                    MovieboxPlayback.mediaHeaders(
-                                        stream,
-                                        origin,
-                                        referer,
-                                        MovieboxPlayback.WEB_UA,
-                                    )
-                                val cacheKey = stream.url + "|" + headers.toSortedMap().toString()
-                                val valid =
-                                    validatedUrls[cacheKey]?.let { MovieboxPlayback.Validated(it) }
-                                        ?: if (cacheKey in failedUrls) null
-                                        else
-                                            try {
-                                                MovieboxPlayback.validate(stream, headers)
-                                            } catch (e: CancellationException) {
-                                                throw e
-                                            } catch (_: Exception) {
-                                                null
-                                            }
-                                Triple(stream, headers, valid)
-                            }
-                        }
-                    }
-                    .map { it.await() }
-            }
-            var count = 0
-            for ((stream, headers, valid) in checked) {
-                val cacheKey = stream.url + "|" + headers.toSortedMap().toString()
-                if (valid == null) {
-                    failedUrls += cacheKey
-                    continue
-                }
-                validatedUrls[cacheKey] = valid.format
-                val captionKey = subject to stream.id
-                if (stream.id.isNotBlank() && captionKey !in captionIds) {
-                    captionIds[captionKey] = stream.audio
-                    captionFormats[captionKey] =
-                        when {
-                            valid.format == MovieboxPlayback.Format.DASH ||
-                                stream.format.equals("DASH", true) -> "DASH"
-                            valid.format == MovieboxPlayback.Format.HLS ||
-                                stream.format.equals("HLS", true) -> "HLS"
-                            else -> "MP4"
-                        }
-                }
-                val key = MovieboxPlayback.key(stream)
-                if (key in choices) continue
-                choices[key] = PlaybackChoice(stream, headers, referer, valid.format)
-                count++
-            }
-            Log.d(
-                TAG,
-                "[PLAYBACK-H5] subject=$subject parsed=${parsed.size} audioFiltered=${parsed.count { it.category == MovieboxPlayback.AudioCategory.UNSUPPORTED }} candidates=${candidates.size} validated=$count se=$se ep=$ep",
-            )
-            return count
-        }
-        fun query(subject: String) = "subjectId=$subject&se=$se&ep=$ep"
-        // Detail is read solely for H5 paths and explicitly declared audio subjects.
-        val detail = metadata(selected.subjectId)
-        val subjects = mutableListOf(Triple(selected.subjectId, "", detail))
-        // Same-ID server metadata can identify the selected subject's original language.
-        val originalLanguage =
-            MovieboxPlayback.audioLanguages(detail ?: JSONObject()).firstOrNull()
-                ?: MovieboxPlayback.objects(detail?.optJSONArray("dubs"))
-                    .firstOrNull { MovieboxPlayback.text(it, "subjectId") == selected.subjectId }
-                    ?.let { MovieboxPlayback.audioLanguages(it).firstOrNull() }
-                    .orEmpty()
-        MovieboxPlayback.objects(detail?.optJSONArray("dubs")).forEach { dub ->
-            val sid = MovieboxPlayback.text(dub, "subjectId")
-            val category = MovieboxPlayback.dubCategory(dub)
-            if (
-                category != MovieboxPlayback.AudioCategory.UNSUPPORTED &&
-                    sid.matches(Regex("[0-9]+")) &&
-                    subjects.none { it.first == sid }
-            )
-                subjects += Triple(sid, MovieboxPlayback.audioLanguages(dub).first(), dub)
-        }
-        val orderedSubjects =
-            subjects.sortedWith(
-                compareBy<Triple<String, String, JSONObject?>> {
-                        if (it.first == selected.subjectId) -1
-                        else MovieboxPlayback.audioOrder(it.second)
-                    }
-                    .thenBy { MovieboxPlayback.audioName(it.second) }
-            )
-        var preferredHost: String? = null
-        for ((subject, audio, initialDetail) in orderedSubjects) {
-            val meta = if (subject == selected.subjectId) initialDetail else metadata(subject)
-            val detail = meta ?: initialDetail ?: JSONObject()
-            val path =
-                playbackContext.knownPath(detail, subject).orEmpty().ifBlank {
-                    playbackContext.resolve(
-                        subject,
-                        selected.subjectId,
-                        selected.title,
-                        selected.detailPath,
-                        detail,
-                    ) { url ->
-                        catalogRequest(url)
-                    }
-                }
-            Log.d(
-                TAG,
-                "[PLAYBACK-H5] subject=$subject metadata=${meta != null} detailPathAvailable=${path.isNotBlank()} se=$se ep=$ep",
-            )
-            if (path.isNotBlank()) detailPaths[subject] = path
-            val encodedPath = URLEncoder.encode(path, "UTF-8")
-            val webDetail = MovieboxPlayback.text(detail, "detailUrl")
-            val fromDetail =
-                if (MovieboxPlayback.http(webDetail))
-                    URI(webDetail).let { "${it.scheme}://${it.host}" }
-                else null
-            val hosts =
-                (listOfNotNull(
-                        preferredHost,
-                        fromDetail?.takeIf { it in MovieboxPlayback.webDomains },
-                    ) + MovieboxPlayback.webDomains)
-                    .distinct()
-            // A failed/empty alias must not hide H5 sources on later aliases, including dubbed
-            // subjects.
-            for (host in hosts) {
-                val url =
-                    "$host/wefeed-h5api-bff/subject/play?${query(subject)}&detailPath=$encodedPath" +
-                        "&streamSignType=1&supportCodecs%5Bhevc%5D=1&supportCodecs%5Bh264%5D=1"
-                // The play endpoint ignores/rejects play-host referers; browser pages live on
-                // movieboxhd.net and media CDNs accept that same page origin.
-                val referer =
-                    "${MovieboxPlayback.WEB_PAGE_HOST}/movies/$encodedPath?id=$subject" +
-                        "&type=/movie/detail&detailSe=&detailEp=&lang=en"
-                val response =
-                    MovieboxPlayback.h5Get(url, h5SessionHeaders(host, referer)) ?: continue
-                Log.d(TAG, "[PLAYBACK-H5] play host=${URI(host).host} subject=$subject HTTP=${response.first}")
-                if (
-                    response.first == 200 &&
-                        collectStreams(
-                            response.second,
-                            subject,
-                            MovieboxPlayback.WEB_PAGE_HOST,
-                            referer,
-                            audio,
-                            if (subject == selected.subjectId) originalLanguage else "",
-                        ) > 0
-                ) {
-                    preferredHost = host
-                    break
-                }
-            }
-        }
-        // Global, deterministic labels: one audio name, one media format, one codec.
-        // CloudStream adds the quality itself; do not repeat "1080p" in the source name.
-        val orderedChoices =
-            choices.values
-                .filter { it.stream.category != MovieboxPlayback.AudioCategory.UNSUPPORTED }
-                .sortedWith(
-                    compareBy<PlaybackChoice> { it.stream.category.ordinal }
-                        .thenByDescending { it.stream.quality ?: 0 }
-                        .thenBy { MovieboxPlayback.codecOrder(it.stream.codec) }
-                        .thenBy { it.format.ordinal }
-                )
-        val labelCounts = mutableMapOf<String, Int>()
-        for (choice in orderedChoices) {
-            val stream = choice.stream
-            val label = MovieboxPlayback.label(stream, choice.format)
-            val group = "$label|${stream.quality}"
-            val number = (labelCounts[group] ?: 0) + 1
-            labelCounts[group] = number
-            val finalLabel = label + if (number > 1) " • Server $number" else ""
-            val type =
-                when (choice.format) {
-                    MovieboxPlayback.Format.DASH -> ExtractorLinkType.DASH
-                    MovieboxPlayback.Format.HLS -> ExtractorLinkType.M3U8
-                    MovieboxPlayback.Format.VIDEO -> ExtractorLinkType.VIDEO
-                }
-            callback(
-                newExtractorLink(name, finalLabel, stream.url, type) {
-                    this.headers = choice.headers
-                    this.referer = choice.referer
-                    stream.quality?.let { this.quality = it }
-                }
-            )
-        }
-        // Each validated stream/resource ID owns its captions; the selected serial index is
-        // unchanged.
-        for ((identity, audio) in captionIds) {
-            val (subject, stream) = identity
-            val suffix =
-                audio.takeIf { it.isNotBlank() }
-                    ?.let { " (${MovieboxPlayback.audioName(it)})" }
-                    .orEmpty()
-            var hasCaptions = false
-            suspend fun emit(raw: String) {
-                val entries = MovieboxPlayback.captionEntries(raw)
-                if (entries.isEmpty()) return
-                hasCaptions = true
-                entries.forEach { (language, url) ->
-                    if (subtitleUrls.add(url))
-                        subtitleCallback(newSubtitleFile(language + suffix, url))
-                }
-            }
-            val params =
-                listOf(
-                    "get-stream-captions" to
-                        "streamId=${URLEncoder.encode(stream,"UTF-8")}&subjectId=$subject",
-                    "get-ext-captions" to
-                        "episode=0&resourceId=${URLEncoder.encode(stream,"UTF-8")}&subjectId=$subject",
-                )
-            for ((endpoint, q) in params) {
-                val url = "$api/wefeed-mobile-bff/subject-api/$endpoint?$q"
-                var response = playbackRequest(url, modernPlaybackHeaders(url, modernBearer))
-                if (response == null || response.first != 200) {
-                    val bearer = legacyBearer()
-                    if (bearer != null) {
-                        val ts = System.currentTimeMillis().toString()
-                        val pathQuery = URI(url).let { it.rawPath + "?" + it.rawQuery }
-                        response =
-                            playbackRequest(
-                                url,
-                                headersFor(ts, generateSignature("GET", pathQuery, ts), bearer),
-                            )
-                    }
-                }
-                if (response == null || response.first != 200) continue
-                try {
-                    emit(response.second)
-                } catch (_: Exception) {
-                    Log.d(TAG, "[SUBTITLE] invalid $endpoint response")
-                }
-            }
-            // The H5 caption endpoint is keyed by the stream resource ID and playback format.
-            if (!hasCaptions) {
-                val detailPath = detailPaths[subject].orEmpty()
-                val captionFormat = captionFormats[identity]
-                if (detailPath.isNotBlank() && !captionFormat.isNullOrBlank()) {
-                    val encodedPath = URLEncoder.encode(detailPath, "UTF-8")
-                    val captionReferer =
-                        "${MovieboxPlayback.WEB_PAGE_HOST}/movies/$encodedPath?id=$subject" +
-                            "&type=/movie/detail&detailSe=&detailEp=&lang=en"
-                    val captionUrl =
-                        "${MovieboxPlayback.WEB_PAGE_HOST}/wefeed-h5api-bff/subject/caption" +
-                            "?format=$captionFormat&id=${URLEncoder.encode(stream,"UTF-8")}" +
-                            "&subjectId=$subject&detailPath=$encodedPath"
-                    val response =
-                        MovieboxPlayback.h5Get(
-                            captionUrl,
-                            h5SessionHeaders(MovieboxPlayback.WEB_PAGE_HOST, captionReferer),
-                        )
-                    if (response?.first == 200) {
-                        try {
-                            emit(response.second)
-                        } catch (_: Exception) {
-                            Log.d(TAG, "[SUBTITLE] invalid H5 caption response")
-                        }
-                    }
-                    Log.d(TAG, "[SUBTITLE] H5 subject=$subject HTTP=${response?.first}")
-                }
-            }
-        }
-        if (choices.isEmpty())
-            Log.e(
-                TAG,
-                "[PLAYBACK-H5] no validated resource subject=${selected.subjectId} se=$se ep=$ep",
-            )
-        return orderedChoices.isNotEmpty()
     }
 
     override fun getVideoInterceptor(extractorLink: ExtractorLink): Interceptor =
