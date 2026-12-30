@@ -946,6 +946,133 @@ class MovieBox : MainAPI() {
         data: String,
         isCasting: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val detailPath = detailPathFromUrl(data)
+        val sid = Regex("[?&](sid|id)=([^&]+)").find(data)?.groupValues?.getOrNull(2)
+        var se = Regex("[?&](?:se|detailSe)=(\d+)").find(data)?.groupValues?.getOrNull(1) ?: "0"
+        var ep = Regex("[?&](?:ep|detailEp)=(\d+)").find(data)?.groupValues?.getOrNull(1) ?: "0"
+
+        val detData = fetchDetailData(detailPath)
+        val detSubject = detData?.get("subject") as? RawMap
+        val detResource = detData?.get("resource") as? RawMap
+
+        val subjectId = if (!sid.isNullOrBlank()) sid else detSubject?.get("subjectId")?.toString().orEmpty()
+        if (subjectId.isBlank()) return false
+
+        if (se == "0" && ep == "0") {
+            val rSeasons = (detResource?.get("seasons") as? List<*>)?.mapNotNull { it as? RawMap }.orEmpty()
+            val firstS = rSeasons.firstOrNull()
+            if (firstS != null && (toInt(firstS["se"]) ?: 0) >= 1) {
+                se = (toInt(firstS["se"]) ?: 1).toString()
+                ep = if ((toInt(firstS["maxEp"]) ?: 0) >= 1) "1" else "0"
+            }
+        }
+
+        val dubs = (detSubject?.get("dubs") as? List<*>)
+            ?.mapNotNull { it as? RawMap }
+            .orEmpty()
+
+        val allDubs = dubs.ifEmpty {
+            listOf(mapOf<String, Any?>("subjectId" to subjectId, "lanName" to "Original"))
+        }
+
+        var found = false
+        val seenSubs = mutableSetOf<String>()
+
+        for (dub in allDubs) {
+            val dubId = dub["subjectId"]?.toString() ?: continue
+            val dubName = dub["lanName"]?.toString() ?: "Unknown"
+
+            val tryConfigs = mutableListOf(Pair(se, ep))
+            if (se == "0" && ep == "0") {
+                tryConfigs.add(Pair("1", "1"))
+            } else {
+                tryConfigs.add(Pair("0", "0"))
+            }
+
+            for ((curSe, curEp) in tryConfigs) {
+                val spaReferer = "https://123movienow.cc/spa/videoPlayPage/movies/$detailPath?id=$dubId&type=/movie/detail&detailSe=$curSe&detailEp=$curEp&lang=en"
+                val headers = mapOf(
+                    "Accept" to "application/json",
+                    "User-Agent" to USER_AGENT,
+                    "X-Client-Info" to "{\"timezone\":\"Asia/Jakarta\"}",
+                    "X-Vip-Restrict" to "0",
+                    "Referer" to spaReferer
+                )
+
+                val playRaw = try {
+                    app.get(
+                        "$playApiBase/wefeed-h5-bff/web/subject/play?subjectId=$dubId&se=$curSe&ep=$curEp&detail_path=$detailPath",
+                        headers = headers
+                    ).text
+                } catch (_: Exception) {
+                    continue
+                }
+
+                val playRoot = tryParseJson<JsonMap>(playRaw) ?: continue
+                val playData = playRoot["data"] as? RawMap ?: continue
+                val hasResource = playData["hasResource"] as? Boolean ?: false
+                if (!hasResource) continue
+
+                val streams = (playData["streams"] as? List<*>)?.mapNotNull { it as? RawMap }.orEmpty()
+                val hls = (playData["hls"] as? List<*>)?.mapNotNull { it as? RawMap }.orEmpty()
+                val dash = (playData["dash"] as? List<*>)?.mapNotNull { it as? RawMap }.orEmpty()
+                val all = streams + hls + dash
+                if (all.isEmpty()) continue
+
+                var dubFound = false
+                all.forEach { item ->
+                    val u = item["url"]?.toString()?.takeIf { it.startsWith("http") } ?: return@forEach
+                    val res = item["resolutions"]?.toString()
+
+                    val label = if (dubs.isNotEmpty()) "$dubName ${res ?: "Auto"}" else "${res ?: "Auto"}"
+
+                    val q = when {
+                        (res ?: "").contains("1080") || u.contains("1080", true) -> Qualities.P1080.value
+                        (res ?: "").contains("720") || u.contains("720", true) -> Qualities.P720.value
+                        (res ?: "").contains("480") || u.contains("480", true) -> Qualities.P480.value
+                        (res ?: "").contains("360") || u.contains("360", true) -> Qualities.P360.value
+                        else -> Qualities.Unknown.value
+                    }
+
+                    callback(newExtractorLink(name, label, u) {
+                        this.quality = q
+                        this.referer = "https://123movienow.cc/"
+                    })
+                    found = true
+                    dubFound = true
+                }
+
+                val captionStreamId = all.firstNotNullOfOrNull { it["id"]?.toString()?.takeIf { id -> id.isNotBlank() } }
+                if (dubFound && captionStreamId != null) {
+                    try {
+                        val capRaw = app.get(
+                            "$playApiBase/wefeed-h5-bff/web/subject/caption?format=MP4&id=$captionStreamId&subjectId=$dubId&detail_path=$detailPath",
+                            headers = headers
+                        ).text
+                        val capRoot = tryParseJson<JsonMap>(capRaw)
+                        val capData = capRoot?.get("data") as? RawMap
+                        val captions = capData?.get("captions") as? List<*>
+                        captions?.forEach { cap ->
+                            val capMap = cap as? RawMap ?: return@forEach
+                            val capUrl = capMap["url"]?.toString()?.takeIf { it.isNotBlank() } ?: return@forEach
+                            val capLang = capMap["lanName"]?.toString() ?: capMap["lan"]?.toString() ?: "Unknown"
+                            if (seenSubs.add(capUrl)) {
+                                subtitleCallback(SubtitleFile(capLang, capUrl))
+                            }
+                        }
+                    } catch (_: Exception) {}
+                }
+
+                if (dubFound) break
+            }
+        }
+
+        return found
+    }
+        isCasting: Boolean,
+        subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
         val detailPath = detailPathFromUrl(data)
