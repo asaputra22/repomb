@@ -16,7 +16,8 @@
         "version": 1,
         "internalName": "Midnight",
         "url": "https://raw.githubusercontent.com/asaputra22/repomb/builds/Midnight.cs3",
-        "name": "Midnight"
+        "name": "Midnight",
+        "description": "Midnight Movies - Watch Online"
     },
     {
         "iconUrl": "https://www.google.com/s2/favicons?domain=https://themoviebox.org",
@@ -37,6 +38,7 @@
         "version": 1,
         "internalName": "MovieBox",
         "url": "https://raw.githubusercontent.com/asaputra22/repomb/builds/MovieBox.cs3",
-        "name": "MovieBox"
+        "name": "MovieBox",
+        "description": "MovieBox - Watch Movies Free Online, Watch TV Series Online"
     }
 ]
