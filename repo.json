@@ -1,0 +1,9 @@
+{
+  "name": "MovieBox Repository",
+  "description": "MovieBox - Watch Free Movies & TV Shows Online in HD",
+  "iconUrl": "https://avatars.githubusercontent.com/u/373736616?v=4",
+  "manifestVersion": 1,
+  "pluginLists": [
+    "https://raw.githubusercontent.com/asaputra22/repomb/builds/plugins.json"
+  ]
+}
